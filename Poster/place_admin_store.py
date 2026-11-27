@@ -203,7 +203,11 @@ def list_places_for_administration(
     base = (
         select(Place.id, PlaceName.name, Place.emoji)
         .join(PlaceName, PlaceName.place_id == Place.id)
-        .where(PlaceName.is_canonical == 1)
+        .where(
+            PlaceName.is_canonical == 1,
+            # Мягко удалённая площадка кабинету не показывается.
+            Place.deleted_at.is_(None),
+        )
     )
     if not superadmin:
         base = base.where(

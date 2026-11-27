@@ -181,7 +181,9 @@ def open_invite(session: Session, token: object) -> InviteOpenResult:
     )
     if row is None or row.revoked_at is not None:
         return InviteOpenResult(status="invalid")
-    if session.get(Place, row.place_id) is None:
+    place = session.get(Place, row.place_id)
+    # Мягко удалённая площадка даёт тот же `invalid`, что и отсутствие.
+    if place is None or place.deleted_at is not None:
         return InviteOpenResult(status="invalid")
     view = _view(session, row)
     if view is None:

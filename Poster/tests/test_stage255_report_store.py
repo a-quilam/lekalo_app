@@ -145,11 +145,15 @@ class BaselineSchemaTests(unittest.TestCase):
 
     def test_journal_holds_single_baseline(self) -> None:
         # Poster 2.6.2: базовая версия 1.0.0 + добавочная миграция 2.
-        self.assertEqual(LATEST_VERSION, 2)
+        self.assertEqual(LATEST_VERSION, 3)
         self.assertEqual(self.migrate(), LATEST_VERSION)
         self.assertEqual(
             _journal(self.path),
-            [(1, "baseline_1_0_0"), (2, "place_photos_2_6_2")],
+            [
+                (1, "baseline_1_0_0"),
+                (2, "place_photos_2_6_2"),
+                (3, "place_soft_delete"),
+            ],
         )
 
     def test_fresh_install_has_event_log_and_reports(self) -> None:

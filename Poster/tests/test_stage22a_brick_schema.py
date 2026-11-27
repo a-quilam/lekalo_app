@@ -77,7 +77,12 @@ class BrickSchemaTests(BrickDatabaseTestCase):
 
     def test_migrations_seed_exactly_thirteen_stable_system_bricks(self) -> None:
         self.assertEqual(
-            self.journal(), [(1, "baseline_1_0_0"), (2, "place_photos_2_6_2")]
+            self.journal(),
+            [
+                (1, "baseline_1_0_0"),
+                (2, "place_photos_2_6_2"),
+                (3, "place_soft_delete"),
+            ],
         )
         # Каталог и БД обязаны совпадать по коду и порядку: базовая версия
         # 1.0.0 сидирует ровно тринадцать системных кирпичиков.

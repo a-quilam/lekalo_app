@@ -246,7 +246,9 @@ def _require_place(session: Session, place_id: int) -> Place:
     if not _valid_positive_id(place_id):
         raise TemplateNotFoundError("Некорректный идентификатор места.")
     place = session.get(Place, place_id)
-    if place is None:
+    # Мягко удалённая площадка для новых действий с шаблонами — как
+    # несуществующая; её исторические снимки не зависят от этого кода.
+    if place is None or place.deleted_at is not None:
         raise TemplateNotFoundError("Место не найдено.")
     return place
 

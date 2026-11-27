@@ -28,8 +28,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from models import Place, PlaceName, utcnow
-from permissions import can_manage_place
+from models import Place, PlaceEditLog, PlaceName, User, utcnow
+from permissions import can_manage_place, is_superadmin
 from template_store import create_standard_template_for_place
 
 # Предел интерфейса: название должно помещаться в карточку/кнопку вместе с
@@ -114,6 +114,18 @@ class PlaceEmojiPermissionError(PlaceEmojiError):
 
 class PlaceEmojiNotFoundError(PlaceEmojiError):
     """Место не найдено (удалено или никогда не существовало)."""
+
+
+class PlaceDeleteError(ValueError):
+    """Мягкое удаление площадки не выполнено."""
+
+
+class PlaceDeletePermissionError(PlaceDeleteError):
+    """Удалять площадки может только суперадминистратор."""
+
+
+class PlaceDeleteNotFoundError(PlaceDeleteError):
+    """Место не найдено — удалять нечего."""
 
 
 @dataclass(frozen=True)
@@ -356,12 +368,13 @@ def list_places(
     Страница мест в порядке создания и общее число доступных мест.
 
     Запрос учитывает только места с каноническим названием: карточка без
-    названия невозможна по прикладному контракту Stage 19A.
+    названия невозможна по прикладному контракту Stage 19A. Мягко удалённые
+    места (миграция 3) из списка исключаются.
     """
     base = (
         select(Place.id, PlaceName.id, PlaceName.name, Place.city, Place.emoji)
         .join(PlaceName, PlaceName.place_id == Place.id)
-        .where(PlaceName.is_canonical == 1)
+        .where(PlaceName.is_canonical == 1, Place.deleted_at.is_(None))
     )
     total = int(session.scalar(select(func.count()).select_from(base.subquery())) or 0)
     rows = session.execute(
@@ -383,9 +396,16 @@ def list_places(
 
 
 def get_place_details(session: Session, place_id: int) -> PlaceDetails | None:
-    """Карточка места; None — если места нет или нарушен контракт названий."""
+    """
+    Карточка АКТИВНОГО места; None — если места нет, оно мягко удалено или
+    нарушен контракт названий.
+
+    Это поиск активной площадки для новых действий (карточки, конструктор,
+    шаблоны, ссылки). Исторические данные анонсов читаются из собственных
+    снимков черновиков/экземпляров и от этой функции не зависят.
+    """
     place = session.get(Place, place_id)
-    if place is None:
+    if place is None or place.deleted_at is not None:
         return None
     names = list(
         session.scalars(
@@ -521,6 +541,9 @@ def search_places(session: Session, query: str) -> list[SearchResult]:
 
     best_by_place: dict[int, SearchResult] = {}
     for place in places:
+        # Мягко удалённое место из поиска исключается целиком.
+        if place.deleted_at is not None:
+            continue
         canonical = canonical_by_place.get(place.id)
         if canonical is None:
             continue
@@ -760,5 +783,60 @@ def set_place_emoji(
     if cleaned not in PLACE_EMOJI_CHOICES:
         raise PlaceEmojiError("Такого эмодзи нет в наборе площадок.")
     place.emoji = cleaned
+    session.commit()
+    return place
+
+
+def delete_place(
+    session: Session,
+    *,
+    actor_telegram_user_id: int,
+    place_id: int,
+) -> Place:
+    """
+    Мягкое удаление площадки — только суперадминистратор.
+
+    Права проверяются ЗДЕСЬ по фактической конфигурации
+    (`permissions.is_superadmin`), а не по данным интерфейса: вызов хранилища
+    обычным администратором места или посторонним отклоняется. Строка места,
+    названия, администраторы, шаблоны, снимки и история анонсов сохраняются —
+    удаляется только «активность» площадки (`deleted_at`), поэтому она
+    исчезает из списков, поиска и новых сценариев, а завершённые анонсы
+    остаются читаемыми из своих снимков.
+
+    Повторное удаление уже удалённой площадки безвредно: метка времени не
+    перезаписывается, аудит не дублируется. В аудите остаётся одна строка
+    `place_delete` в той же транзакции, что и флаг.
+    """
+    if not isinstance(actor_telegram_user_id, int) or isinstance(
+        actor_telegram_user_id, bool
+    ):
+        raise PlaceDeletePermissionError(
+            "Удалять площадки может только суперадминистратор."
+        )
+    if not is_superadmin(actor_telegram_user_id):
+        raise PlaceDeletePermissionError(
+            "Удалять площадки может только суперадминистратор."
+        )
+    place = session.get(Place, place_id)
+    if place is None:
+        raise PlaceDeleteNotFoundError("Место не найдено.")
+    if place.deleted_at is not None:
+        return place
+
+    place.deleted_at = utcnow()
+    actor_id = session.scalar(
+        select(User.id).where(User.telegram_user_id == actor_telegram_user_id)
+    )
+    session.add(
+        PlaceEditLog(
+            place_id=place.id,
+            actor_user_id=actor_id,
+            action="place_delete",
+            old_value=None,
+            new_value=None,
+            created_at=utcnow(),
+        )
+    )
     session.commit()
     return place

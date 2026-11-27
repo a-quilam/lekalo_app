@@ -634,6 +634,11 @@ DEFAULTS: dict[str, str] = {
     "admin.confirmation.naznachit_etogo_polzovatelya": "Назначить этого пользователя администратором места?",
     "admin.confirmation.podtverdite_naznachenie": "Подтвердите назначение",
     "admin.confirmation.podtverdite_snyatie_administratora": "Подтвердите снятие администратора",
+    "admin.place_delete.podtverdite": (
+        "🗑 Удалить площадку «{canonical_name}»?\n\n"
+        "Она исчезнет из списков, поиска и конструктора анонсов. "
+        "История анонсов и снимки сохранятся."
+    ),
     "admin.confirmation.podtverdite_zamenu_administratora": "Подтвердите замену администратора",
     "admin.confirmation.poluchatel": "{title}\n\n📍 {canonical_name}\nПолучатель: {user_label}\n\n{action_line}",
     "admin.confirmation.seychas_novyy_administrator": (
@@ -972,6 +977,7 @@ DEFAULTS: dict[str, str] = {
     "alerts.admin.adres_otsutstvuet_obnovite_menyu": "Адреса уже нет. Откройте редактирование заново.",
     "alerts.admin.mesto_naydeno": "Место не найдено.",
     "alerts.admin.mesto_nedostupno": "Место недоступно.",
+    "alerts.admin.ploschadka_udalena": "Площадка удалена.",
     "alerts.admin.mesto_suschestvuet": "Такого места нет.",
     "alerts.admin.mesto_suschestvuet_udaleno": "Место не найдено. Возможно, его удалили.",
     "alerts.admin.nazvanie_izmeneno_udaleno": "Название уже изменено или удалено.",
@@ -1263,6 +1269,7 @@ DEFAULTS: dict[str, str] = {
     "buttons.admin.ssylka": "✏️ Ссылка",
     "buttons.admin.standartnyy_shablon": "📄 Шаблон",
     "buttons.admin.udalit": "🗑 Удалить",
+    "buttons.admin.udalit_ploschadku": "Удалить площадку",
     "buttons.admin.upravlyat_administratorom": "👤 Управлять администратором",
     "buttons.admin.utverdit_poluchatelya": "✅ Утвердить получателя",
     "buttons.admin.uvedomit_poluchatelya_raz": "🔔 Уведомить получателя ещё раз",

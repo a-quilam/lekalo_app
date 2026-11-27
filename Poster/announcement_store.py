@@ -1031,7 +1031,9 @@ def _start_place_announcement(
     assert isinstance(place_id, int)
 
     place = session.get(Place, place_id)
-    if place is None:
+    # Мягко удалённая площадка неотличима от несуществующей: новый конструктор
+    # по ней не начинается.
+    if place is None or place.deleted_at is not None:
         raise AnnouncementNotFoundError("Место не найдено.")
     details = get_place_details(session, place_id)
     if details is None:

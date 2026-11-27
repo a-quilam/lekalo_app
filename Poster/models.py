@@ -128,6 +128,10 @@ class Place(Base):
     # без DEFAULT), существующие строки миграция заполняет текущим `🚀`;
     # пустое значение читается как эмодзи по умолчанию.
     emoji: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Мягкое удаление (миграция 3): NULL — площадка активна; метка времени —
+    # суперадмин скрыл её из списков/поиска и новых сценариев. Строка и вся
+    # история (анонсы, снимки, шаблоны, администраторы, медиа) сохраняются.
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
     )

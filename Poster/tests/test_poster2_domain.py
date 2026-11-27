@@ -171,7 +171,7 @@ class AnnouncementSchemaContractTests(_FilledDatabaseTestCase):
 
     def test_reinit_keeps_rows_links_checks_and_passes_integrity(self) -> None:
         # Poster 2.6.2: базовая версия 1.0.0 + добавочная миграция 2.
-        self.assertEqual(LATEST_VERSION, 2)
+        self.assertEqual(LATEST_VERSION, 3)
         self.assertEqual(run_migrations(self.engine), LATEST_VERSION)
 
         connection = sqlite3.connect(self.path)

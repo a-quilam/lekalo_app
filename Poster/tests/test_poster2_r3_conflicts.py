@@ -1191,7 +1191,7 @@ class ConflictMigrationTests(unittest.TestCase):
         # Вся схема, включая таблицы конфликтов R3, входит в базовую версию
         # 1.0.0; Poster 2.6.2 добавил добавочную версию 2 (фото, эмодзи,
         # локальные описания кирпичиков).
-        self.assertEqual(LATEST_VERSION, 2)
+        self.assertEqual(LATEST_VERSION, 3)
 
     def test_filled_database_keeps_data_and_tables(self) -> None:
         from sqlalchemy import text

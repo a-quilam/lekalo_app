@@ -187,11 +187,14 @@ from place_state import clear_place_session
 from place_store import (
     PLACE_EMOJI_CHOICES,
     PLACE_EMOJI_PAGE_SIZE,
+    PlaceDeleteNotFoundError,
+    PlaceDeletePermissionError,
     PlaceDetails,
     PlaceEmojiError,
     PlaceEmojiNotFoundError,
     PlaceEmojiPermissionError,
     PlaceNameError,
+    delete_place,
     find_name_conflicts,
     get_place_details,
     normalize_place_name,
@@ -276,6 +279,8 @@ PHASES = {
     # набора). Фаза отдельная, чтобы «◀️ Назад» возвращала в карточку, а не
     # в список мест.
     "place_emoji_picker",
+    # Мягкое удаление площадки: подтверждение с явными «Удалить/Отмена».
+    "confirm_delete_place",
     # Poster 2.4.1 T2: ссылка для создания анонса — экран полной карточки.
     "invite",
     # Poster 2.5 A3: служебный подраздел управления администратором места.
@@ -316,6 +321,8 @@ _SUPER_ONLY_PHASES = {
     "confirm_assign",
     "confirm_replace",
     "confirm_revoke",
+    # Мягкое удаление площадки — исключительно суперадмин.
+    "confirm_delete_place",
     "proposal_global_list",
 } | REPORTS_PHASES
 SUPER_ONLY_PHASES = _SUPER_ONLY_PHASES
@@ -2381,6 +2388,18 @@ def _place_keyboard(
                 )
             ]
         )
+    # Мягкое удаление площадки (только суперадмин). Кнопка остаётся в блоке
+    # действий места: навигация и последние административные строки (контракт
+    # E4) не сдвигаются. Подтверждение — отдельной фазой с явными кнопками.
+    if access_kind == "superadmin":
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    tr("buttons.admin.udalit_ploschadku"),
+                    callback_data=f"adm_delete_place:{details.place_id}",
+                )
+            ]
+        )
     # E4: навигация — тоже пара.
     rows.append(
         [
@@ -4199,6 +4218,53 @@ async def _render_phase(
                     )
                 else:
                     text, keyboard = emoji_screen
+        elif phase == "confirm_delete_place":
+            # Мягкое удаление: подтверждение с ЭКРАНИРОВАННЫМ названием и
+            # явными «Удалить площадку»/«Отмена» (тексты экранирует `tr`).
+            if details is None:
+                state.clear()
+                state.update(_new_state())
+                notice = notice or tr(
+                    "admin.render_phase.mesto_suschestvuet_bylo_udaleno"
+                )
+                text, keyboard = _places_content(session, state, access_kind, user_id)
+            elif state.get("delete_confirm_place_id") != details.place_id:
+                # Контекст ожидания не соответствует этой площадке: ничего
+                # не удаляем, показываем обычную карточку.
+                state["phase"] = "place"
+                text = _place_text(
+                    details,
+                    state,
+                    session,
+                    viewer_telegram_user_id=user_id,
+                )
+                keyboard = _place_keyboard(
+                    details,
+                    session,
+                    access_kind=access_kind,
+                    viewer_telegram_user_id=user_id,
+                )
+            else:
+                text = tr(
+                    "admin.place_delete.podtverdite",
+                    canonical_name=details.canonical_name,
+                )
+                keyboard = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                tr("buttons.admin.udalit_ploschadku"),
+                                callback_data="adm_delete_confirm",
+                            )
+                        ],
+                        [
+                            InlineKeyboardButton(
+                                tr("buttons.admin.otmena"),
+                                callback_data="adm_delete_cancel",
+                            )
+                        ],
+                    ]
+                )
         else:  # confirm_*
             if details is None:
                 state.clear()
@@ -4651,6 +4717,124 @@ async def handle_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await query.answer()
     state["expected_admin_telegram_user_id"] = active.user.telegram_user_id
     state["phase"] = "confirm_revoke"
+    await _render_phase(update, context, state)
+
+
+async def handle_delete_place(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """
+    «Удалить площадку»: показ подтверждения мягкого удаления.
+
+    Только суперадмин (каждый вызов проверяет фактическую конфигурацию —
+    отозванные права не проходят). Требуется живая карточка места и фаза
+    именно этой площадки; подтверждение открывается отдельной фазой и само
+    ничего не удаляет.
+    """
+    query = ctx.query(update)
+    if not is_superadmin(ctx.user(update).id):
+        await query.answer(DENIED_ALERT, show_alert=True)
+        return
+    state = load_admin_session(ctx.user(update).id)
+    if state is None or state.get("phase") not in PLACE_ACTION_PHASES:
+        await _stale(update)
+        return
+    data = query.data or ""
+    try:
+        place_id = int(data[len("adm_delete_place:") :])
+    except (TypeError, ValueError):
+        await _stale(update)
+        return
+    if state.get("place_id") != place_id:
+        await _stale(update)
+        return
+    session = SessionLocal()
+    try:
+        details = get_place_details(session, place_id)
+    finally:
+        session.close()
+    if details is None:
+        # Площадка уже удалена (или исчезла): повторное нажатие безопасно.
+        await query.answer(tr("alerts.admin.mesto_nedostupno"), show_alert=True)
+        return
+    await query.answer()
+    state["delete_confirm_place_id"] = place_id
+    state["phase"] = "confirm_delete_place"
+    await _render_phase(update, context, state)
+
+
+async def handle_delete_confirm(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """
+    Подтверждение мягкого удаления площадки.
+
+    Требуется контекст ожидания ИМЕННО этой площадки
+    (`confirm_delete_place` + совпадающий `delete_confirm_place_id`):
+    прямое forged-нажатие без открытого подтверждения — устаревшая кнопка.
+    Права проверяются и здесь, и в хранилище (`place_store.delete_place`).
+    Успех снимает контекст и возвращает в список мест; удалённая площадка
+    исчезает из него, история остаётся нетронутой.
+    """
+    query = ctx.query(update)
+    if not is_superadmin(ctx.user(update).id):
+        await query.answer(DENIED_ALERT, show_alert=True)
+        return
+    state = load_admin_session(ctx.user(update).id)
+    if state is None or state.get("phase") != "confirm_delete_place":
+        await _stale(update)
+        return
+    place_id = state.get("delete_confirm_place_id")
+    if not isinstance(place_id, int) or isinstance(place_id, bool):
+        await _stale(update)
+        return
+    if state.get("place_id") != place_id:
+        await _stale(update)
+        return
+
+    session = SessionLocal()
+    try:
+        try:
+            delete_place(
+                session, actor_telegram_user_id=ctx.user(update).id, place_id=place_id
+            )
+            denied_alert = None
+        except PlaceDeletePermissionError:
+            denied_alert = DENIED_ALERT
+        except PlaceDeleteNotFoundError:
+            # Уже удалена/исчезла: повторное подтверждение безвредно.
+            denied_alert = tr("alerts.admin.mesto_nedostupno")
+    finally:
+        session.close()
+    if denied_alert is not None:
+        await query.answer(denied_alert, show_alert=True)
+        return
+    await query.answer()
+    state.pop("delete_confirm_place_id", None)
+    state["phase"] = "places"
+    await _render_phase(
+        update,
+        context,
+        state,
+        notice=tr("alerts.admin.ploschadka_udalena"),
+    )
+
+
+async def handle_delete_cancel(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """«Отмена» подтверждения удаления: контекст снимается, ничего не меняется."""
+    query = ctx.query(update)
+    if not is_superadmin(ctx.user(update).id):
+        await query.answer(DENIED_ALERT, show_alert=True)
+        return
+    state = load_admin_session(ctx.user(update).id)
+    if state is None or state.get("phase") != "confirm_delete_place":
+        await _stale(update)
+        return
+    await query.answer()
+    state.pop("delete_confirm_place_id", None)
+    state["phase"] = "place"
     await _render_phase(update, context, state)
 
 
@@ -9203,6 +9387,11 @@ def admin_handlers() -> list[BaseHandler]:
         CallbackQueryHandler(handle_assign, pattern=r"^adm_assign:\d+$"),
         CallbackQueryHandler(handle_replace, pattern=r"^adm_replace:\d+$"),
         CallbackQueryHandler(handle_revoke, pattern=r"^adm_revoke:\d+$"),
+        # Мягкое удаление площадки (только суперадмин): подтверждение,
+        # явные «Удалить площадку»/«Отмена».
+        CallbackQueryHandler(handle_delete_place, pattern=r"^adm_delete_place:\d+$"),
+        CallbackQueryHandler(handle_delete_confirm, pattern=r"^adm_delete_confirm$"),
+        CallbackQueryHandler(handle_delete_cancel, pattern=r"^adm_delete_cancel$"),
         CallbackQueryHandler(handle_pick_user, pattern=r"^adm_pick:\d+$"),
         CallbackQueryHandler(handle_search_again, pattern=r"^adm_search_again$"),
         CallbackQueryHandler(handle_cancel_confirm, pattern=r"^adm_cancel_confirm$"),

@@ -2316,9 +2316,25 @@ _MIGRATION_2_PLACE_PHOTOS = Migration(
     requires_tables=("places",),
 )
 
+# Суперадминское мягкое удаление площадки: колонка `places.deleted_at`
+# (NULL — активна, метка времени — скрыта из списков/поиска и новых
+# сценариев). Изменение строго добавочное: старые строки получают NULL
+# («активна») без backfill, история анонсов/снимков/шаблонов не трогается.
+# Версии 1 и 2 не редактируются: контрольные суммы сохраняются.
+_MIGRATION_3_PLACE_SOFT_DELETE = Migration(
+    version=3,
+    name="place_soft_delete",
+    statements=(
+        "ALTER TABLE places ADD COLUMN deleted_at DATETIME",
+        "CREATE INDEX ix_places_deleted_at ON places (deleted_at)",
+    ),
+    requires_tables=("places",),
+)
+
 DEFAULT_MIGRATIONS: tuple[Migration, ...] = (
     MIGRATION_1_0_0_BASELINE,
     _MIGRATION_2_PLACE_PHOTOS,
+    _MIGRATION_3_PLACE_SOFT_DELETE,
 )
 
 LATEST_VERSION = DEFAULT_MIGRATIONS[-1].version if DEFAULT_MIGRATIONS else 0

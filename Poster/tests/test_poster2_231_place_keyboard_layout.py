@@ -197,14 +197,19 @@ class PlaceKeyboardLayoutTests(unittest.TestCase):
             self.assertEqual(
                 [data for _label, data in rows[-1]], ["adm_places", "main_menu"]
             )
+            # Суперадмин видит отдельную строку «Удалить площадку» перед навигацией.
             self.assertEqual(
-                [data for _label, data in rows[-2]], [f"adm_invite:{place_id}"]
+                [data for _label, data in rows[-2]], [f"adm_delete_place:{place_id}"]
             )
             self.assertEqual(
-                [data for _label, data in rows[-3]], [f"adm_assign:{place_id}"]
+                [data for _label, data in rows[-3]], [f"adm_invite:{place_id}"]
+            )
+            self.assertEqual(
+                [data for _label, data in rows[-4]], [f"adm_assign:{place_id}"]
             )
             self.assertIn(f"adm_assign:{place_id}", _callbacks(h))
             self.assertIn(f"adm_invite:{place_id}", _callbacks(h))
+            self.assertIn(f"adm_delete_place:{place_id}", _callbacks(h))
 
     @scenario_test
     async def test_superadmin_with_admin_gets_manage_subsection_entry(self, h) -> None:
@@ -219,11 +224,14 @@ class PlaceKeyboardLayoutTests(unittest.TestCase):
             rows = _rows(h)
             # Замена/снятие больше не вываливаются на карточку: одна точка входа.
             self.assertEqual(
-                [data for _label, data in rows[-3]],
+                [data for _label, data in rows[-4]],
                 [f"adm_place_admins:{place_id}"],
             )
             self.assertEqual(
-                [data for _label, data in rows[-2]], [f"adm_invite:{place_id}"]
+                [data for _label, data in rows[-3]], [f"adm_invite:{place_id}"]
+            )
+            self.assertEqual(
+                [data for _label, data in rows[-2]], [f"adm_delete_place:{place_id}"]
             )
             self.assertEqual(
                 [data for _label, data in rows[-1]], ["adm_places", "main_menu"]

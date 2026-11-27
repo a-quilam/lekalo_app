@@ -1483,7 +1483,7 @@ class R3MigrationTests(unittest.TestCase):
 
     def test_latest_version_is_baseline(self) -> None:
         # Poster 2.6.2: базовая версия 1.0.0 + добавочная миграция 2.
-        self.assertEqual(LATEST_VERSION, 2)
+        self.assertEqual(LATEST_VERSION, 3)
 
     def test_fresh_database_has_conflict_tables_and_integrity(self) -> None:
         from migrations import run_migrations
