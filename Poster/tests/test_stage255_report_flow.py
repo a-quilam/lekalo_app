@@ -672,17 +672,24 @@ class ReportFlowTests(unittest.TestCase):
         # `post_init` приложения — совмещённый hook: автоочистка анонсов и
         # список команд. Саму очистку здесь не зовём (она ходит в рабочую
         # фабрику `database.SessionLocal`), проверяется регистрация и
-        # публикация единственной команды.
+        # публикация команд личного чата.
         self.assertIs(h.app.post_init, bot_module.post_init_application)
         await bot_module.post_init_set_my_commands(h.app)
         published = [call for call in h.calls if call["type"] == "set_my_commands"]
-        self.assertEqual(len(published), 1)
-        commands = published[0]["args"][0]
-        self.assertEqual(
-            [(command.command, command.description) for command in commands],
-            [("report", text("report.command.description"))],
-        )
-        self.assertIsInstance(commands[0], BotCommand)
+        self.assertEqual(len(published), 2)
+        for call, language in zip(published, (None, "ru"), strict=True):
+            commands = call["args"][0]
+            self.assertEqual(call["scope"].to_dict(), {"type": "all_private_chats"})
+            self.assertEqual(call["language_code"], language)
+            self.assertEqual(
+                [(command.command, command.description) for command in commands],
+                [
+                    ("new_anounce", "Создать анонс"),
+                    ("start", "Главное меню"),
+                    ("report", text("report.command.description")),
+                ],
+            )
+            self.assertIsInstance(commands[0], BotCommand)
 
     @scenario_test
     async def test_block9_undelivered_notification_is_logged(self, h) -> None:

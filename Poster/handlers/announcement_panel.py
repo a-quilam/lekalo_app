@@ -286,7 +286,7 @@ async def handle_field_callback(
         # бы путь в истории конструктора).
         wizard._enter_editor_path(wizard._ui(context), instance.id)
         await wizard._show_announcement_controls(
-            context, ctx.chat(update).id, details, instance=instance
+            update, context, details, instance=instance
         )
         wizard.remember_conversation_state(update, context, wizard.AW_PREVIEW)
         return

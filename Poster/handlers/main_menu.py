@@ -174,7 +174,9 @@ def manage_text() -> str:
     return tr("menu.manage")
 
 
-async def render_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def render_main_menu(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, reanchor: bool = True
+) -> None:
     """
     Рисует главное меню на существующем экране (или создаёт новый экран).
 
@@ -187,7 +189,8 @@ async def render_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     # навигация пользовательским сообщением → старый экран удаляется,
     # новый создаётся рядом с вводом (Stage 16, дефект №7); callback —
     # guard-пропуск, кнопки и так на экране
-    await screen.reanchor_screen(update, context)
+    if reanchor:
+        await screen.reanchor_screen(update, context)
     # Poster 2.5 §53: справка — временный Rich Message. Возврат в меню
     # удаляет её (Rich Message нельзя перерисовать в обычный экран), а
     # анонсы пользователя не трогаются. После рестарта службы id есть только
@@ -211,9 +214,10 @@ async def render_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     clear_admin_session(user_id)
     clear_brick_session(user_id)
     clear_template_session(user_id)
-    if screen.screen_ref(user_data) is None:
-        screen.hydrate_screen_ref(user_data, user_id)
     chat_id = ctx.chat(update).id
+    ref = screen.screen_ref(user_data) or screen.hydrate_screen_ref(user_data, user_id)
+    if ref and ref["chat_id"] != chat_id:
+        user_data.pop("screen", None)
     await screen.render_screen(
         context,
         user_data,
@@ -240,9 +244,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     `/start` без payload работает как прежде.
     """
     from handlers.admin import handle_transfer_start
+    from handlers.announcement_wizard import leave_announcement
+    from handlers.catalogs import clear_catalog_session
     from handlers.place_invite import open_invite_payload
+    from handlers.report import leave_private_form
 
-    if await handle_transfer_start(update, context):
+    args = getattr(context, "args", None) or []
+    if len(args) == 1 and args[0].startswith("tf_"):
+        leave_private_form(update)
+        clear_catalog_session(ctx.user(update).id)
+        await leave_announcement(update, context)
+    if len(args) == 1 and await handle_transfer_start(update, context):
         # /start с payload передачи — отдельный экран; команду убираем так же,
         # как в обычном меню. WIP-пост не трогается.
         await screen.drop_user_input(update, context)
@@ -252,7 +264,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         # Ссылка обработана: конструктор площадки или отказ. WIP-пост не
         # трогается; сообщение с командой обработчик убирает сам.
         return invite_state
-    await render_main_menu(update, context)
+    leave_private_form(update)
+    clear_catalog_session(ctx.user(update).id)
+    await leave_announcement(update, context)
+    await render_main_menu(update, context, reanchor=False)
     # Сообщение с командой — временный ввод: меню уже на экране, убираем
     # его best-effort (при сбое очистки диалог не ломается)
     await screen.drop_user_input(update, context)
@@ -274,6 +289,7 @@ async def _close_screen(
     сохраняется. Двух конкурирующих меню в чате не остаётся: вернувшись из
     справки, пользователь получит НОВЫЙ экран, а не правку старого.
     """
+    await screen.hide_contact_keyboard(context.bot, user_data, user_id, chat_id)
     ref = screen.screen_ref(user_data)
     if ref is None:
         ref = screen.hydrate_screen_ref(user_data, user_id)

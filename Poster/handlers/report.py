@@ -459,6 +459,14 @@ def _is_private(update: Update) -> bool:
     return chat is not None and chat.type == ChatType.PRIVATE
 
 
+def leave_private_form(update: Update) -> None:
+    """Явный переход не оставляет скрытую форму, перехватывающую текст."""
+    if _is_private(update):
+        user_id, chat_id = ctx.user(update).id, ctx.chat(update).id
+        if _load_form(user_id, chat_id) is not None:
+            _save_form(user_id, chat_id, None)
+
+
 # —— команда `/report` —————————————————————————————————————————————————
 
 

@@ -153,6 +153,9 @@ def _make_place(h: Harness, name: str, *, admin_tg: int | None = ADMIN_TG) -> in
 async def _open_library(h: Harness, place_id: int, *, tg: int = ADMIN_TG) -> None:
     await h.text("/admin", user_id=tg)
     await h.callback(f"adm_place:{place_id}", user_id=tg)
+    assert f"adm_pfotos:{place_id}" not in _callbacks(h)
+    await h.callback(f"adm_edit_place:{place_id}", user_id=tg)
+    assert ("Лого площадки", f"adm_pfotos:{place_id}") in h.screen_buttons()
     await h.callback(f"adm_pfotos:{place_id}", user_id=tg)
 
 
@@ -360,6 +363,8 @@ class PlacePhotoListTests(unittest.TestCase):
         self.assertNotIn("second1", h.screen_text())
 
         await h.callback(f"adm_pfotos:{second}", user_id=ADMIN_TG)
+        self.assertIn("Снимков в фототеке: 2", h.screen_text())
+        await _open_library(h, second)
         self.assertIn("Снимков в фототеке: 1", h.screen_text())
 
 
@@ -621,10 +626,14 @@ class PlacePhotoBackTests(unittest.TestCase):
         cat.assert_shows(self, h.screen_text(), "admin.place_photos.spisok_html")
         self.assertEqual(len(_library(h, place_id)), 1)
 
-        # Список → карточка места (и это рабочая карточка, а не «устарело»).
+        # Список → редактирование той же площадки, включая перезапуск.
+        await h.restart()
         await h.callback("adm_pfoto_back", user_id=ADMIN_TG)
         cat.assert_not_stale(self, _last_alert(h))
-        cat.assert_shows(self, h.screen_text(), "admin.place.mesto")
+        cat.assert_shows(
+            self, h.screen_text(), "admin.build.redaktirovanie_mesta_nazvanie"
+        )
+        self.assertEqual(_library(h, place_id)[0].id, photo_id)
         self.assertIn(f"adm_pfotos:{place_id}", _callbacks(h))
 
     @scenario_test

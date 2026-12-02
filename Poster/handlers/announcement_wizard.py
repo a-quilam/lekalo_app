@@ -170,7 +170,7 @@ from utils import tg_context as ctx
 from utils.inline_buttons import danger_button, disabled_button
 from utils.parsers import app_today
 from utils.place_labels import place_title
-from utils.tg_html import FormattedText, capture_message_text, escape_html
+from utils.tg_html import FormattedText, capture_message_text, capture_text, escape_html
 from utils.ui_texts import join_blocks, tr, tr_plain, tr_safe
 
 # Poster 2.0 S3 п.1: вид вопроса/календаря вынесен в `wizard_questions`,
@@ -740,9 +740,7 @@ async def _nav_render(
         # временный служебный экран (доп. поля, шаг мастера) закрывается:
         # иначе в чате осталась бы вторая, уже нерабочая клавиатура.
         await _close_service_screen(update, context)
-        await _show_announcement_controls(
-            context, ctx.chat(update).id, details, instance=instance
-        )
+        await _show_announcement_controls(update, context, details, instance=instance)
         return AW_PREVIEW
     if screen_name == NAV_PREVIEW:
         return await _render_preview(update, context, details)
@@ -1237,13 +1235,21 @@ async def _render(
     context: ContextTypes.DEFAULT_TYPE,
     text: str,
     keyboard: InlineKeyboardMarkup | None = None,
+    *,
+    contact_input: bool = False,
 ) -> None:
     user_data = ctx.data(context)
     user_id = _user_id(update)
     if screen.screen_ref(user_data) is None:
         screen.hydrate_screen_ref(user_data, user_id)
     await screen.render_screen(
-        context, user_data, ctx.chat(update).id, text, keyboard, user_id=user_id
+        context,
+        user_data,
+        ctx.chat(update).id,
+        text,
+        keyboard,
+        user_id=user_id,
+        contact_input=contact_input,
     )
     # Poster 2.3 H1: ref экрана и режим ввода фиксируются одной записью.
     # Снимок нужен, чтобы после рестарта службы следующий текст продолжил шаг,
@@ -3294,6 +3300,29 @@ async def _render_footer_choose(
     return AW_EXTRAS
 
 
+def _is_contact(field: AnnouncementFieldState) -> bool:
+    return field.code == "контакт" and field.value_type == BRICK_TYPE_SHORT_TEXT
+
+
+def _contact_target(snapshot: dict | None) -> dict | None:
+    if snapshot is None:
+        return None
+    # Link entry changes the Back destination, not the field receiving input.
+    return {key: value for key, value in snapshot.items() if key != "link_entry"}
+
+
+async def _offer_contact(update, context) -> None:
+    target = _contact_target(_resume_snapshot(_ui(context), ctx.chat(update).id))
+    if target is not None:
+        await screen.show_contact_keyboard(update, context, target)
+
+
+async def dismiss_contact(update, context) -> None:
+    await screen.hide_contact_keyboard(
+        context.bot, ctx.data(context), _user_id(update), ctx.chat(update).id
+    )
+
+
 async def _render_question(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -3440,7 +3469,9 @@ async def _render_question(
     humor_line = _question_humor_line(update, details, field, error=error)
     if humor_line:
         text = f"{text}\n\n{_h(humor_line)}"
-    await _render(update, context, text, keyboard)
+    await _render(update, context, text, keyboard, contact_input=_is_contact(field))
+    if _is_contact(field):
+        await _offer_contact(update, context)
     return AW_QUESTIONS
 
 
@@ -3703,8 +3734,8 @@ async def _save_question_value(
             ui.pop("field_edit", None)
             await _close_service_screen(update, context)
             await _show_announcement_controls(
+                update,
                 context,
-                ctx.chat(update).id,
                 applied,
                 instance=_instance_for(applied, field_edit_instance),
             )
@@ -3962,8 +3993,8 @@ def _control_keyboard(details, instance) -> InlineKeyboardMarkup:
 
 
 async def _show_announcement_controls(
+    update: Update,
     context: ContextTypes.DEFAULT_TYPE,
-    chat_id: int,
     details,
     *,
     instance=None,
@@ -3978,6 +4009,8 @@ async def _show_announcement_controls(
     instance = instance if instance is not None else _instance_for(details)
     if instance is None:
         return
+    await dismiss_contact(update, context)
+    chat_id = ctx.chat(update).id
     keyboard = _control_keyboard(details, instance)
     if delivery.needs_control_panel(len(details.publication_photos)):
         panel_id = instance.panel_message_id
@@ -4043,9 +4076,7 @@ async def _apply_field_list(
         fields = _text_fields(_load_fields(_user_id(update), details.draft_id))
     except AnnouncementError as exc:
         logger.info("Поля анонса #%s не прочитаны: %s", details.draft_id, exc)
-        await _show_announcement_controls(
-            context, ctx.chat(update).id, details, instance=instance
-        )
+        await _show_announcement_controls(update, context, details, instance=instance)
         return False
     chat_id = ctx.chat(update).id
     keyboard = _field_list_keyboard(fields, instance.id, page)
@@ -4648,6 +4679,10 @@ async def _show_field_input(
         ui.pop("field_input_view", None)
         return await _return_to_field_list(update, context, details, instance.id)
     _remember_resume(_user_id(update), ctx.data(context), ctx.chat(update).id, ui)
+    if _is_contact(field) and not screen.contact_prompt(
+        ctx.data(context), _user_id(update), ctx.chat(update).id
+    ):
+        await _offer_contact(update, context)
     return AW_PREVIEW
 
 
@@ -5812,8 +5847,8 @@ async def _extras_disabled_next(
         WizardStage.COMPLETED,
     }:
         await _show_announcement_controls(
+            update,
             context,
-            ctx.chat(update).id,
             details,
             instance=_instance_for(details, instance_id),
         )
@@ -5877,7 +5912,7 @@ async def _back_from_extras(
         # текстовых полей. Список — отдельный раздел редактора, и возврат из
         # доп. полей в него вводил бы в заблуждение.
         await _show_announcement_controls(
-            context, ctx.chat(update).id, details, instance=_instance_for(details)
+            update, context, details, instance=_instance_for(details)
         )
         return AW_PREVIEW
     # Живой черновик: предыдущий шаг мастера (список открывают из вопросов
@@ -6059,7 +6094,15 @@ async def _render_extra_value_prompt(
     )
     # Требование VI: на экране значения — та же пара «◀️ Назад | ⏭ Пропустить».
     rows += keyboard_layouts.pair(back_button, skip_button)
-    await _render(update, context, text, InlineKeyboardMarkup(rows))
+    await _render(
+        update,
+        context,
+        text,
+        InlineKeyboardMarkup(rows),
+        contact_input=_is_contact(field),
+    )
+    if _is_contact(field):
+        await _offer_contact(update, context)
     return AW_EXTRAS
 
 
@@ -6961,6 +7004,7 @@ async def _render_photo_mode(
     ui = _ui(context)
     _set_details(ui, details)
     _clear_active(ui)
+    await dismiss_contact(update, context)
     # Фото-режим продолжает принимать снимки обычным сообщением (H1/S4):
     # без этого после рестарта снимок ушёл бы в подсказку меню.
     ui["photo_step"] = True
@@ -8510,6 +8554,7 @@ async def _close_service_screen(
     user_id = _user_id(update)
     chat_id = ctx.chat(update).id
     user_data = ctx.data(context)
+    await dismiss_contact(update, context)
     _clear_resume(user_id, user_data, chat_id)
     ref = screen.screen_ref(user_data)
     if ref is None:
@@ -8823,9 +8868,58 @@ async def _reject_catalog_text(
     )
 
 
-async def _handle_active_text(
+async def handle_contact_button(
     update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Reserve the exact reply text before report/search/other free-text handlers."""
+    if not _is_private_chat(update) or update.effective_user is None:
+        return
+    user_id, chat_id = _user_id(update), ctx.chat(update).id
+    data = ctx.data(context)
+    prompt = screen.contact_prompt(data, user_id, chat_id)
+    snapshot = _load_resume(user_id)
+    ui = data.get("announcement_ui")
+    if (
+        prompt
+        and snapshot
+        and _contact_target(prompt.get("target")) == _contact_target(snapshot)
+        and not _other_session_active(user_id)
+    ):
+        if (
+            ui is None
+        ):  # Restart: same actor/chat/draft/instance checks as manual input.
+            target = _resume_target(user_id, snapshot, chat_id)
+            if target:
+                _, ui = target
+                data["announcement_ui"] = ui
+        if ui and _resume_snapshot(ui, chat_id) == snapshot:
+            username = update.effective_user.username
+            if not username:
+                if "hint" not in prompt:
+                    hint = await context.bot.send_message(
+                        chat_id, tr("wizard.contact.no_username")
+                    )
+                    prompt["hint"] = hint.message_id
+                    screen.save_payload_key(user_id, screen.CONTACT_KEY, prompt)
+                await screen.drop_user_input(update, context)
+                return
+            state = await _handle_active_text(update, context, username=username)
+            if state is not None:
+                remember_conversation_state(update, context, state)
+                return
+    # Late/repeated press: never store the label, even outside the wizard.
+    await screen.hide_contact_keyboard(context.bot, data, user_id, chat_id, force=True)
+    await screen.drop_user_input(update, context)
+
+
+async def _handle_active_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, username: str | None = None
 ) -> int | None:
+    value = (
+        capture_text(f"@{username}", None)
+        if username is not None
+        else capture_message_text(update.effective_message)
+    )
     ui = _ui(context)
     brick_id = ui.get("active_brick_id")
     source = ui.get("active_source")
@@ -8851,6 +8945,8 @@ async def _handle_active_text(
         if found is None:
             return await _stale(update, context)
         instance, field = found
+        if username is not None and not _is_contact(field):
+            return None
         if field.value_type == BRICK_TYPE_CHOICE:
             return await _field_input_error(
                 update,
@@ -8866,7 +8962,7 @@ async def _handle_active_text(
             details,
             instance,
             field,
-            capture_message_text(update.effective_message),
+            value,
             drop_input=True,
         )
 
@@ -8876,6 +8972,8 @@ async def _handle_active_text(
         if found is None:
             return await _stale(update, context)
         index, field = found
+        if username is not None and not _is_contact(field):
+            return None
         if ui.get("active_brick_id") != field.brick_id:
             return await _stale(update, context)
         if not _delivered_text_question_allowed(details, field):
@@ -8892,13 +8990,12 @@ async def _handle_active_text(
             return await _reject_choice_text(
                 update, context, details, field, index, "question"
             )
-        raw = capture_message_text(update.effective_message)
         return await _save_question_value(
             update,
             context,
             details,
             field,
-            raw,
+            value,
             index=index,
             drop_input=True,
         )
@@ -8911,16 +9008,17 @@ async def _handle_active_text(
         return await _stale(update, context)
     definition = _extra_definition(details, extra, _user_id(update))
     field = _extra_field_state(details, definition)
+    if username is not None and not _is_contact(field):
+        return None
     await _reanchor(update, context)
     if field.value_type == BRICK_TYPE_CHOICE:
         return await _reject_choice_text(update, context, details, field, -1, "extra")
-    raw = capture_message_text(update.effective_message)
     return await _save_extra_value(
         update,
         context,
         details,
         extra,
-        raw,
+        value,
         drop_input=True,
         notice=tr("wizard.handle_choice.znachenie_dopolnitelnogo"),
     )
@@ -9239,7 +9337,13 @@ async def _archive_published_controls(
     Вызывается только на выходе в меню; ошибки best-effort: навигация не
     должна ломаться из-за того, что Telegram не дал снять клавиатуру.
     """
-    draft_id = _ui(context).get("draft_id")
+    ui = ctx.data(context).get("announcement_ui") or {}
+    draft_id = ui.get("draft_id")
+    if not draft_id:
+        # После рестарта режим редактирования известен по снимку ввода.
+        snapshot = _load_resume(_user_id(update)) or {}
+        if snapshot.get("source") == "field":
+            draft_id = snapshot.get("draft_id")
     if not draft_id:
         return
     chat_id = ctx.chat(update).id
@@ -9261,19 +9365,20 @@ async def _archive_published_controls(
     await _archive_instance_controls(context.bot, chat_id, instance)
 
 
-async def _exit_to_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    user_id = _user_id(update)
-    # 2.5.2 §2: у опубликованного анонса одно место управления. Выход в меню
-    # закрывает управление экземпляром, иначе прежние кнопки остались бы в
-    # чате рядом с меню. Черновик при этом не меняется.
+async def leave_announcement(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Закрывает управление и ожидание ввода, не изменяя сам анонс."""
     await _archive_published_controls(update, context)
     _clear_ui(context)
-    # H1: явный выход закрывает приём ввода — обычный текст больше не
-    # должен «оживлять» черновик.
-    _clear_resume(user_id, ctx.data(context), ctx.chat(update).id)
-    _clear_other_sessions(user_id)
+    drop_resume_snapshot(update, context)
+    forget_conversation_state(update, context)
+
+
+async def _exit_to_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     from handlers.main_menu import render_main_menu
 
+    await leave_announcement(update, context)
     await render_main_menu(update, context)
     return ConversationHandler.END
 
@@ -10817,12 +10922,9 @@ async def _command_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     обрабатывается по общим правилам, иначе открытие ссылки внутри диалога
     молча возвращало бы в меню (Poster 2.2 U4b).
     """
-    from handlers.place_invite import open_invite_payload
+    from handlers.main_menu import start
 
-    invite_state = await open_invite_payload(update, context)
-    if invite_state is not None:
-        return invite_state
-    return await _exit_to_main_menu(update, context)
+    return await start(update, context)
 
 
 async def _command_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:

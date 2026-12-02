@@ -191,6 +191,9 @@ DEFAULTS: dict[str, str] = {
     "wizard.field_input.hint": "⏳ Ожидаю {title}",
     # A1: единственная кнопка навигации клавиатуры ввода. Ввод прекращается,
     # незавершённый текст отбрасывается, прежнее значение остаётся.
+    "wizard.contact.button": "Отправить мой ник",
+    "wizard.contact.prompt": "Введите контакт вручную или отправьте свой @ник кнопкой.",
+    "wizard.contact.no_username": "У вас нет публичного @ника в Telegram. Введите контакт вручную или отмените ввод.",
     "wizard.field_input.cancel": "Отменить",
     # Тело единственной панели медиагруппы на время ввода (2+ фото): панель
     # — единственное место, где видно, какое поле ждёт значения.
@@ -1227,7 +1230,7 @@ DEFAULTS: dict[str, str] = {
     "buttons.admin.dobavit_nazvanie": "➕ Добавить название",
     "buttons.admin.da_udalit_foto": "🗑 Да, удалить снимок",
     "buttons.admin.foto_nomer": "🗑 Снимок {number}",
-    "buttons.admin.foto_ploschadki": "📷 Фото площадки",
+    "buttons.admin.foto_ploschadki": "Лого площадки",
     "buttons.admin.prilozhit_fayly": "📷 Приложить файлы",
     "buttons.admin.glavnoe_menyu": "🏠 В меню",
     "buttons.admin.globalnye_predlozheniya": "🌍 Глобальные предложения ({system_pending})",
@@ -1316,7 +1319,7 @@ DEFAULTS: dict[str, str] = {
     "buttons.places.vernutsya_spisku": "◀️ Вернуться к списку",
     "buttons.places.vybrat_alternativnoe_nazvanie": "🔤 Выбрать альтернативное название",
     "buttons.places.ya_admin_mesta": "🛡 Я администратор места",
-    "buttons.places.public_invite": "📝 Создать анонс по этой площадке",
+    "buttons.places.public_invite": "Скопировать ссылку",
     "buttons.templates.ispravit": "✏️ Исправить",
     "buttons.templates.ispravit_tekst": "✏️ Исправить текст",
     "buttons.templates.izmenit_nazvanie": "✏️ Изменить название",
@@ -2025,6 +2028,8 @@ DEFAULTS: dict[str, str] = {
     # Команда /report: экраны формы, уведомление суперадминистраторам и
     # просмотр репорта разработчиком. Раздел в уведомлении — короткая
     # подпись технического кода экрана (`main`, `wizard`, `places`, ...).
+    "commands.new_anounce": "Создать анонс",
+    "commands.start": "Главное меню",
     "report.command.description": "Сообщить о проблеме",
     "report.screen.start": (
         "Что-то багануло или сделано некрасиво? Хотите отправить репорт?"

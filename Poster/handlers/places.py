@@ -35,6 +35,7 @@ import config
 from admin_state import clear_admin_session
 from brick_state import clear_brick_session
 from database import SessionLocal
+from handlers.place_invite_screen import invite_copy_button, invite_url_text
 from models import PlaceName, User
 from permissions import can_manage_place
 from place_edit_store import PlaceEditValueError, clean_address_text
@@ -1514,19 +1515,15 @@ async def _public_invite_link(
     """
     Deep link конструктора для публичной карточки (Poster 2.6.2 §4).
 
-    Ссылка не персональная и не даёт прав: показывается ДЕЙСТВУЮЩАЯ ссылка
-    площадки (её выдаёт администратор в своей карточке). Просмотр карточки
-    ничего не создаёт и не перевыпускает — иначе обычный просмотр был бы
-    скрытой записью в БД. Любая ошибка чтения — карточка просто остаётся
-    без блока, а не падает.
+    Ссылка общая с административной карточкой и не даёт прав. Если её
+    ещё нет, бот выпускает её при первом просмотре; повторные просмотры
+    используют тот же токен. При ошибке карточка доступна без блока ссылки.
     """
-    from place_invite_store import get_active_invite
+    from place_invite_store import ensure_public_invite
     from utils.deep_links import deep_link
 
     try:
-        invite = get_active_invite(session, place_id)
-        if invite is None:
-            return None
+        invite = ensure_public_invite(session, place_id)
         return await deep_link(context, invite.token)
     except Exception as exc:  # noqa: BLE001 — ссылка не должна ронять карточку
         logger.info("Ссылка для площадки %s не показана: %s", place_id, exc)
@@ -1584,14 +1581,12 @@ def _manage_card_content(
 
     rows: list[list[InlineKeyboardButton]] = []
     if link:
-        # Poster 2.6.2 §4: блок «Создать анонс для этой площадки:» и кнопка
-        # со ссылкой. Ссылка ведёт в конструктор именно этого места и НЕ
-        # открывает админ-экраны: прав по ней не выдаётся.
         lines.append("")
         lines.append(tr("places.public.invite_title"))
-        rows.append(
-            [InlineKeyboardButton(tr("buttons.places.public_invite"), url=link)]
-        )
+        lines.append(invite_url_text(link))
+        copy = invite_copy_button(tr("buttons.places.public_invite"), link)
+        if copy is not None:
+            rows.append([copy])
     rows.append(
         [
             InlineKeyboardButton(
@@ -1620,11 +1615,17 @@ async def open_place_picker(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     Поиск и добавление — отдельные кнопки, а не замена списка. Состояние
     раздела сбрасывается: это вход в создание анонса, а не справочник.
     """
+    from handlers.announcement_wizard import leave_announcement
+    from handlers.catalogs import clear_catalog_session
+    from handlers.report import leave_private_form
+
     query = getattr(update, "callback_query", None)
     if query is not None:
         await query.answer()
-    await screen.reanchor_screen(update, context)
     user_id = ctx.user(update).id
+    await leave_announcement(update, context)
+    leave_private_form(update)
+    clear_catalog_session(user_id)
     clear_admin_session(user_id)
     clear_brick_session(user_id)
     clear_template_session(user_id)

@@ -14,6 +14,7 @@
 
 Правила слоя:
 
+- если публичной площадке ещё не выдана ссылка, бот создаёт её от системы;
 - токен случайный (URL-safe, 22 символа) и НЕ содержит `place_id`:
   payload ссылки не раскрывает внутренние ключи и не перебирается;
 - на площадку не больше одной действующей ссылки (частичный уникальный
@@ -136,7 +137,21 @@ def ensure_invite(
     existing = get_active_invite(session, place_id)
     if existing is not None:
         return existing
-    return _create_link(session, place_id=place_id, actor=actor)
+    return _create_link(session, place_id=place_id, created_by_user_id=actor.id)
+
+
+def ensure_public_invite(session: Session, place_id: int) -> InviteLinkView:
+    """Публичная ссылка на живую площадку; зритель не получает прав.
+
+    Новую ссылку выдаёт сам бот: `created_by_user_id` остаётся NULL, а не
+    приписывается зрителю или администратору. Существующую не перевыпускаем.
+    """
+    existing = get_active_invite(session, place_id)
+    if existing is not None:
+        return existing
+    if get_place_details(session, place_id) is None:
+        raise PlaceInviteError("Площадка не найдена.")
+    return _create_link(session, place_id=place_id, created_by_user_id=None)
 
 
 def regenerate_invite(
@@ -160,7 +175,7 @@ def regenerate_invite(
             )
             .values(revoked_at=utcnow())
         )
-        link = _create_link(session, place_id=place_id, actor=actor)
+        link = _create_link(session, place_id=place_id, created_by_user_id=actor.id)
     except Exception:
         session.rollback()
         raise
@@ -215,7 +230,9 @@ def _require_manager(
     return actor
 
 
-def _create_link(session: Session, *, place_id: int, actor: User) -> InviteLinkView:
+def _create_link(
+    session: Session, *, place_id: int, created_by_user_id: int | None
+) -> InviteLinkView:
     """
     Вставляет новую действующую ссылку, обходя редкую коллизию токена.
 
@@ -227,7 +244,7 @@ def _create_link(session: Session, *, place_id: int, actor: User) -> InviteLinkV
         row = PlaceInviteLink(
             token=generate_token(),
             place_id=place_id,
-            created_by_user_id=actor.id,
+            created_by_user_id=created_by_user_id,
             created_at=utcnow(),
         )
         session.add(row)

@@ -188,6 +188,7 @@ async def _open_place_card(h: Harness, place_id: int, *, tg: int = ADMIN_TG) -> 
 
 async def _open_system_bricks(h: Harness, place_id: int, *, tg: int = ADMIN_TG) -> None:
     await _open_place_card(h, place_id, tg=tg)
+    await h.callback(f"adm_bricks:{place_id}", user_id=tg)
     await h.callback(f"adm_pbricks:{place_id}", user_id=tg)
 
 
@@ -205,7 +206,8 @@ class PlaceSystemBricksListTests(unittest.TestCase):
     async def test_entry_button_and_first_page(self, h: Harness) -> None:
         place_id = _make_place(h, "Дом культуры", admin_tg=ADMIN_TG)
         await _open_place_card(h, place_id)
-
+        self.assertNotIn(f"adm_pbricks:{place_id}", _callbacks(h))
+        await h.callback(f"adm_bricks:{place_id}", user_id=ADMIN_TG)
         self.assertIn(f"adm_pbricks:{place_id}", _callbacks(h))
         self.assertIn(LIST_LABEL, [label for label, _d in h.screen_buttons()])
 
@@ -431,18 +433,13 @@ class PlaceBrickBackTests(unittest.TestCase):
         cat.assert_not_stale(self, _last_alert(h))
         cat.assert_shows(self, h.screen_text(), "admin.place_bricks.spisok_html")
 
-        # В списке «◀️ Назад» — это переход в карточку ЭТОЙ площадки;
-        # нажимаем фактическую кнопку экрана, а не внутренний callback.
-        back_callbacks = [
-            data
-            for _label, data in h.screen_buttons()
-            if (data or "") == f"adm_place:{place_id}"
-        ]
-        self.assertTrue(
-            back_callbacks, f"нет возврата в карточку: {h.screen_buttons()}"
-        )
-        await h.callback(f"adm_place:{place_id}", user_id=ADMIN_TG)
+        self.assertIn("adm_pbrick_back", _callbacks(h))
+        await h.restart()
+        await h.callback("adm_pbrick_back", user_id=ADMIN_TG)
         cat.assert_not_stale(self, _last_alert(h))
+        self.assertIn(f"adm_pbricks:{place_id}", _callbacks(h))
+        self.assertIn(f"adm_brick_new:{place_id}", _callbacks(h))
+        await h.callback(f"adm_place:{place_id}", user_id=ADMIN_TG)
         cat.assert_shows(self, h.screen_text(), "admin.place.mesto")
 
     @scenario_test

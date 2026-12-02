@@ -39,6 +39,7 @@ try:
         HARNESS_IMPORT_ERROR,
         scenario_test,
     )
+    from tests.test_poster2_u4b_deeplink_tester import _assert_refused_invite
     from user_store import get_or_create_user
 
     ACCEPTANCE_IMPORT_ERROR = HARNESS_IMPORT_ERROR
@@ -391,13 +392,13 @@ class IssuanceRightsTests(unittest.TestCase):
         await h.callback(f"plm_open:{place_id}", user_id=PLAIN_TG)
         self.assertEqual(_callbacks(h, "adm_invite:"), [])
         self.assertEqual(_callbacks(h, "plm_invite:"), [])
-        await h.callback(f"adm_invite:{place_id}", user_id=PLAIN_TG)
-
-        self.assertEqual(_invites(h), [], "обычный пользователь ссылку не выдаёт")
-        self.assertNotIn("?start=", h.screen_text())
-        # Устаревшая кнопка перевыпуска тоже ничего не выдаёт.
-        await h.callback(f"adm_invite_regen:{place_id}", user_id=PLAIN_TG)
-        self.assertEqual(_invites(h), [])
+        self.assertIn("?start=", h.screen_text())
+        self.assertEqual([row.place_id for row in _invites(h)], [place_id])
+        for action in ("adm_invite", "adm_invite_regen"):
+            with self.subTest(action=action):
+                await _assert_refused_invite(
+                    self, h, f"{action}:{place_id}", user_id=PLAIN_TG
+                )
 
     @scenario_test
     async def test_admin_of_another_place_cannot_issue(self, h):
@@ -408,14 +409,22 @@ class IssuanceRightsTests(unittest.TestCase):
         await h.callback("manage_places", user_id=OTHER_TG)
         await h.callback(f"plm_open:{foreign_place}", user_id=OTHER_TG)
         self.assertEqual(_callbacks(h, "adm_invite:"), [], "чужой карточки нет кнопки")
-        await h.callback(f"adm_invite:{foreign_place}", user_id=OTHER_TG)
-        self.assertEqual(_invites(h), [], "чужую ссылку админ не выдаёт")
+        await _assert_refused_invite(
+            self, h, f"adm_invite:{foreign_place}", user_id=OTHER_TG
+        )
+        self.assertEqual(
+            [row.place_id for row in _invites(h)],
+            [foreign_place],
+            "чужую ссылку админ не выдаёт",
+        )
 
         await h.callback("plm_back", user_id=OTHER_TG)
         await h.callback(f"plm_open:{own_place}", user_id=OTHER_TG)
         await h.callback(f"adm_invite:{own_place}", user_id=OTHER_TG)
-        self.assertEqual(_active_tokens(h), [_token_from_screen(h)])
-        self.assertEqual([row.place_id for row in _invites(h)], [own_place])
+        self.assertEqual(_token_from_screen(h), _active_tokens(h)[-1])
+        self.assertEqual(
+            [row.place_id for row in _invites(h)], [foreign_place, own_place]
+        )
 
     @scenario_test
     async def test_superadmin_can_issue_for_any_place(self, h):

@@ -88,6 +88,33 @@ def _invites(h):
         return list(session.scalars(select(PlaceInviteLink)).all())
 
 
+def _invite_history(h):
+    return sorted(
+        (row.id, row.place_id, row.token, row.created_by_user_id, row.revoked_at)
+        for row in _invites(h)
+    )
+
+
+async def _assert_refused_invite(test, h, callback, *, user_id):
+    from admin_state import load_admin_session
+    from place_state import load_place_session
+
+    before = h.screen(), h.screen_message_id()
+    history = _invite_history(h)
+    admin = load_admin_session(user_id)
+    place = load_place_session(user_id)
+    answers_before = len(h.answers())
+    await h.callback(callback, user_id=user_id)
+    answers = h.answers()[answers_before:]
+    test.assertEqual(len(answers), 1)
+    test.assertTrue(answers[0].get("show_alert"))
+    cat.assert_stale(test, h.answer_texts()[-1])
+    test.assertEqual((h.screen(), h.screen_message_id()), before)
+    test.assertEqual(load_admin_session(user_id), admin)
+    test.assertEqual(load_place_session(user_id), place)
+    test.assertEqual(_invite_history(h), history)
+
+
 def _active(h):
     return [row for row in _invites(h) if row.revoked_at is None]
 
@@ -128,10 +155,18 @@ class InviteIssuanceSecurityTests(unittest.TestCase):
         self.assertEqual(_callbacks(h, "adm_invite:"), [])
         self.assertEqual(_callbacks(h, "plm_invite:"), [])
 
+        # Публичная карточка чужой площадки: ссылка выдаётся автоматически
+        # (общая с админской), поэтому проверяем её отсутствие у других мест.
+        self.assertIn("?start=", h.screen_text())
         # Подделанная кнопка: отказ в callback'е, ссылка не создаётся.
-        await h.callback(f"adm_invite:{place_id}", user_id=STRANGER_TG)
-        self.assertTrue(h.answers())
-        self.assertEqual(_invites(h), [])
+        await _assert_refused_invite(
+            self, h, f"adm_invite:{place_id}", user_id=STRANGER_TG
+        )
+        self.assertEqual(
+            [row.place_id for row in _invites(h)],
+            [place_id],
+            "подделка не выдаёт ссылку",
+        )
 
     @scenario_test
     async def test_admin_of_another_place_cannot_get_link(self, h):
@@ -144,11 +179,13 @@ class InviteIssuanceSecurityTests(unittest.TestCase):
         self.assertEqual(
             _callbacks(h, "adm_invite:"), [], "у чужой карточки нет кнопки ссылки"
         )
-        await h.callback(f"adm_invite:{foreign_place}", user_id=FOREIGN_ADMIN_TG)
+        await _assert_refused_invite(
+            self, h, f"adm_invite:{foreign_place}", user_id=FOREIGN_ADMIN_TG
+        )
 
         self.assertEqual(
             [row.place_id for row in _invites(h)],
-            [],
+            [foreign_place],
             "админ другой площадки не выдаёт чужую ссылку",
         )
 
@@ -156,7 +193,10 @@ class InviteIssuanceSecurityTests(unittest.TestCase):
         await h.callback("plm_back", user_id=FOREIGN_ADMIN_TG)
         await h.callback(f"plm_open:{own_place}", user_id=FOREIGN_ADMIN_TG)
         await h.callback(f"adm_invite:{own_place}", user_id=FOREIGN_ADMIN_TG)
-        self.assertEqual([row.place_id for row in _active(h)], [own_place])
+        self.assertEqual(
+            sorted(row.place_id for row in _active(h)),
+            sorted([foreign_place, own_place]),
+        )
 
     @scenario_test
     async def test_superadmin_issues_link_for_any_place(self, h):

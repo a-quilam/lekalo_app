@@ -53,6 +53,7 @@ import unittest
 from utils.ui_texts import tr
 
 try:
+    from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove
     from telegram.error import BadRequest
 
     from announcement_store import FIELD_STATUS_KNOWN, build_announcement_fields
@@ -781,7 +782,14 @@ class DateAndContactTests(unittest.TestCase):
         draft, _place_id = await _delivered_standard(h, photos=1)
         active = _only_active(h, draft.id)
         message_id = _announcement_id(active)
+        opening = len(h.calls)
         await _open_input(h, active.id, CONTACT_ID)
+        offers = [
+            c
+            for c in _created_since(h, opening)
+            if isinstance(c.get("reply_markup"), ReplyKeyboardMarkup)
+        ]
+        self.assertEqual(len(offers), 1)
 
         rows = _rows(_markup_for(h, message_id))
         self.assertEqual(
@@ -801,8 +809,14 @@ class DateAndContactTests(unittest.TestCase):
             stored.publication_text,
             "контакт не применён к анонсу",
         )
-        self.assertEqual(_created_since(h, start), [], "ввод контакта создал сообщение")
-        self.assertEqual(_messages_since(h, start), [])
+        created = _created_since(h, start)
+        self.assertEqual(len(created), 1, "допустимо только снятие reply-клавиатуры")
+        self.assertEqual(created[0]["type"], "message")
+        self.assertIsInstance(created[0].get("reply_markup"), ReplyKeyboardRemove)
+        for call in (offers[0], created[0]):
+            (temporary_id,) = h.bot.call_message_ids[id(call)]
+            self.assertIn(temporary_id, h.deleted_ids())
+        self.assertNotIn(message_id, h.deleted_ids())
         self.assertTrue(_field_buttons(h), "список полей не вернулся")
         _assert_one_control(h, message_id, "после ввода контакта")
 

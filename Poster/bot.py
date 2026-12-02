@@ -3,10 +3,11 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, BotCommandScopeAllPrivateChats, Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CommandHandler,
     ContextTypes,
     MessageHandler,
     TypeHandler,
@@ -21,16 +22,21 @@ from handlers.announcement_panel import (
     announcement_panel_handlers,
     field_handlers,
 )
-from handlers.announcement_wizard import announcement_wizard_handlers
+from handlers.announcement_wizard import (
+    announcement_wizard_handlers,
+    dismiss_contact,
+    handle_contact_button,
+)
 from handlers.bricks import bricks_handlers
 from handlers.catalogs import catalog_handlers
 from handlers.main_menu import main_menu_handlers
 from handlers.noop import noop_handlers
-from handlers.places import places_handlers
+from handlers.places import open_place_picker, places_handlers
 from handlers.report import report_handlers
 from handlers.templates import templates_handlers
 from handlers.user_tracking import track_user
 from log_config import setup_logging
+from utils import screen
 from utils import tg_context as ctx
 from utils.parsers import APP_TZ
 from utils.ui_texts import tr
@@ -193,23 +199,29 @@ async def _announcement_cleanup_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def post_init_set_my_commands(application: Application) -> None:
-    """
-    Публичный список команд бота: единственная `/report` (этап C).
-
-    Описание — из каталога текстов. Сбой Telegram логируется и НЕ мешает
-    запуску: без списка команд бот работоспособен, а причина видна в логе.
-    """
-    try:
-        await application.bot.set_my_commands(
-            [
-                BotCommand(
-                    command="report",
-                    description=tr("report.command.description"),
+    """Личное меню и русское переопределение; глобальное меню не меняем."""
+    commands = [
+        BotCommand("new_anounce", tr("commands.new_anounce")),
+        BotCommand("start", tr("commands.start")),
+        BotCommand("report", tr("report.command.description")),
+    ]
+    for language_code in (None, "ru"):
+        try:
+            published = await application.bot.set_my_commands(
+                commands,
+                scope=BotCommandScopeAllPrivateChats(),
+                language_code=language_code,
+            )
+            if not published:
+                logger.warning(
+                    "Telegram не подтвердил обновление меню (%s).", language_code
                 )
-            ]
-        )
-    except Exception:  # noqa: BLE001 — список команд не критичен для запуска
-        logger.exception("Не удалось обновить список команд бота.")
+        except Exception as exc:  # noqa: BLE001 — меню не должно блокировать polling
+            logger.warning(
+                "Не удалось обновить меню Telegram (%s): %s",
+                language_code,
+                type(exc).__name__,
+            )
 
 
 async def post_init_application(application: Application) -> None:
@@ -270,6 +282,18 @@ def build_application() -> Application:
     # выполняется до сценариев, не отвечает в чат и не меняет порядок групп 0.
     application.add_handler(TypeHandler(Update, track_user), group=-1)
 
+    # Commands always leave the contact keyboard (also future picker commands).
+    application.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & filters.COMMAND, dismiss_contact),
+        group=-2,
+    )
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & filters.Text([screen.CONTACT_BUTTON]),
+            handle_contact_button,
+        )
+    )
+
     # Безопасный no-op индикатора пагинации (`noop:<page>:<total>`) — самым
     # первым в группе 0. Индикатор «2/4» — обычная кнопка (PTB 22.8 не знает
     # `disabled`), и если пропустить нажатие в активный ConversationHandler,
@@ -296,6 +320,13 @@ def build_application() -> Application:
     # ввод конструктора идёт прежним путём.
     for handler in report_handlers():
         application.add_handler(handler)
+
+    # Из активного мастера команда должна выйти до его fallback.
+    application.add_handler(
+        CommandHandler(
+            "new_anounce", open_place_picker, filters=filters.ChatType.PRIVATE
+        )
+    )
 
     # Адаптивный мастер анонсов Stage 27B — первым: у него собственные
     # entry-точка aw_start и команда /new_wizard. Явный вход завершает

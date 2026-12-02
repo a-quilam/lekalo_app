@@ -5,8 +5,8 @@ Poster 2.6.2 §4: публичная карточка места и deep link к
 Контракт:
 
 1. публичная карточка (её видит ЛЮБОЙ пользователь, в том числе не-админ)
-   показывает блок «Создать анонс для этой площадки:» и кнопку со ссылкой
-   `https://t.me/<бот>?start=<token>`;
+   показывает текст `https://t.me/<бот>?start=<token>` и нативную кнопку
+   копирования (без URL-действия или callback);
 2. ссылка одна на площадку и не персональная: два разных пользователя видят
    один и тот же адрес, второй строки в `place_invite_links` не появляется;
 3. переход по ссылке сразу открывает конструктор ИМЕННО этой площадки — без
@@ -122,10 +122,25 @@ def _url_buttons(h: Harness) -> list[tuple[str, str]]:
     ]
 
 
+def _copy_buttons(h: Harness) -> list[dict[str, object]]:
+    record = h.screen()
+    assert record is not None, "экрана ещё не было"
+    markup = record.get("reply_markup")
+    assert markup is not None, "у экрана нет клавиатуры"
+    return [
+        button.to_dict()
+        for row in markup.inline_keyboard
+        for button in row
+        if button.copy_text is not None
+    ]
+
+
 def _public_link(h: Harness) -> str:
-    links = _url_buttons(h)
-    assert links, f"на карточке нет кнопки-ссылки: {h.screen_buttons()}"
-    return links[0][1]
+    buttons = _copy_buttons(h)
+    assert len(buttons) == 1, f"ожидалась кнопка копирования: {h.screen_buttons()}"
+    data = buttons[0]["copy_text"]
+    assert isinstance(data, dict)
+    return str(data["text"])
 
 
 def _token_from_link(link: str) -> str:
@@ -194,10 +209,14 @@ class PublicCardLinkTests(unittest.TestCase):
         self.assertFalse(
             _can_manage(h, VIEWER_TG, place_id), "посетитель не должен быть админом"
         )
-        links = _url_buttons(h)
-        self.assertEqual(len(links), 1, f"ожидалась одна кнопка-ссылка: {links}")
-        label, link = links[0]
-        cat.assert_shows(self, label, "buttons.places.public_invite")
+        self.assertEqual(_url_buttons(h), [])
+        link = _public_link(h)
+        self.assertIn(link, h.screen_text().splitlines())
+        self.assertEqual(
+            _copy_buttons(h),
+            [{"text": "Скопировать ссылку", "copy_text": {"text": link}}],
+        )
+        self.assertEqual(_drafts(h, VIEWER_TG), [])
         self.assertTrue(
             link.startswith(f"https://t.me/{h.bot.username}?start="),
             f"ссылка должна вести на бота: {link!r}",
@@ -214,21 +233,35 @@ class PublicCardLinkTests(unittest.TestCase):
         cat.assert_shows(self, h.screen_text(), "places.manage.title")
 
     @scenario_test
-    async def test_card_without_issued_link_has_no_block(self, h: Harness) -> None:
-        """
-        Пока ссылку не выпустил администратор, блока нет — и просмотр её НЕ
-        создаёт: публичная карточка ничего не пишет в БД.
-        """
+    async def test_public_card_has_link_before_first_admin_visit(
+        self, h: Harness
+    ) -> None:
         place_id = _seed_place(h, with_link=False)
-        _seed_user(h, VIEWER_TG)
+        await _open_public_card(h, place_id, tg=VIEWER_TG)
+        link = _public_link(h)
+        self.assertIn(link, h.screen_text().splitlines())
+        self.assertEqual(_active_tokens(h, place_id), [_token_from_link(link)])
+        self.assertEqual(_drafts(h, VIEWER_TG), [])
+        self.assertFalse(_can_manage(h, VIEWER_TG, place_id))
+        await _open_public_card(h, place_id, tg=OWNER_TG)
+        await h.callback(f"adm_invite:{place_id}", user_id=OWNER_TG)
+        self.assertEqual(_public_link(h), link)
+
+    @scenario_test
+    async def test_admin_and_public_copy_same_place_link(self, h: Harness) -> None:
+        place_id = _seed_place(h, "Дом культуры")
+        other_id = _seed_place(h, "Библиотека")
+        await _open_public_card(h, place_id, tg=OWNER_TG)
+        await h.callback(f"adm_invite:{place_id}", user_id=OWNER_TG)
+        admin_link = _public_link(h)
+        self.assertIn(admin_link, h.screen_text().splitlines())
 
         await _open_public_card(h, place_id, tg=VIEWER_TG)
-
-        text = h.screen_text()
-        self.assertIn("Дом культуры", text)
-        self.assertNotIn(cat.text("places.public.invite_title"), text)
-        self.assertEqual(_url_buttons(h), [])
-        self.assertEqual(_active_tokens(h, place_id), [], "просмотр выдал ссылку")
+        self.assertEqual(_public_link(h), admin_link)
+        await _open_public_card(h, other_id, tg=VIEWER_TG)
+        self.assertNotEqual(_public_link(h), admin_link)
+        self.assertEqual(_active_tokens(h, place_id), [_token_from_link(admin_link)])
+        self.assertEqual(_drafts(h, VIEWER_TG), [])
 
     @scenario_test
     async def test_link_is_the_same_for_two_users(self, h: Harness) -> None:

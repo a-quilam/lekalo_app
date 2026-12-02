@@ -46,6 +46,7 @@ try:
         HARNESS_IMPORT_ERROR,
         scenario_test,
     )
+    from tests.test_poster2_u4b_deeplink_tester import _assert_refused_invite
     from user_store import get_or_create_user
 
     INTEGRATION_IMPORT_ERROR = HARNESS_IMPORT_ERROR
@@ -472,15 +473,12 @@ class StaleAndForgedButtonsTests(unittest.TestCase):
 
         await _open_handbook(h)
         await h.callback(f"plm_open:{foreign}")
-        # Просмотр чужого места: кнопки ссылки нет вовсе.
+        # Публичная ссылка есть, но административной кнопки нет.
         self.assertEqual(_callbacks(h, "adm_invite:"), [])
-
-        await h.callback(f"adm_invite:{foreign}")
-        alert = _last_alert(h).lower()
-        self.assertTrue(alert, "подделанная кнопка должна получить отказ")
-        cat.assert_stale(self, alert)
-        self.assertEqual(_active_invites_count(h), 0, "ссылка не выдана")
-        self.assertNotIn("?start=", h.screen_text())
+        self.assertIn("?start=", h.screen_text())
+        await _assert_refused_invite(
+            self, h, f"adm_invite:{foreign}", user_id=DEFAULT_USER_ID
+        )
         state = load_place_session(DEFAULT_USER_ID)
         assert state is not None
         self.assertEqual(state["phase"], "manage_card")

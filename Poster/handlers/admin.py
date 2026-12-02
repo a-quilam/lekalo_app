@@ -1159,6 +1159,14 @@ def _brick_list_content(
                 )
             ]
         )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    tr("buttons.admin.sistemnye_kirpichiki"),
+                    callback_data=f"adm_pbricks:{place_id}",
+                )
+            ]
+        )
     back_data = f"adm_place:{place_id}" if place_scoped else "adm_places"
     rows.append([InlineKeyboardButton(tr("buttons.nav.back"), callback_data=back_data)])
     return text, InlineKeyboardMarkup(rows)
@@ -1304,12 +1312,7 @@ def _place_brick_list_content(
     if nav:
         rows.append(nav)
     rows.append(
-        [
-            InlineKeyboardButton(
-                tr("buttons.nav.back"),
-                callback_data=f"adm_place:{place_id}",
-            )
-        ]
+        [InlineKeyboardButton(tr("buttons.nav.back"), callback_data="adm_pbrick_back")]
     )
     return text, InlineKeyboardMarkup(rows)
 
@@ -1425,7 +1428,7 @@ def _place_photo_list_content(
     state: dict,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """
-    «📷 Фото площадки»: библиотека снимков ЭТОЙ площадки.
+    «Лого площадки»: библиотека снимков ЭТОЙ площадки.
 
     Порядок — порядок добавления (`place_photo_store.list_place_photos`), он
     стабилен между открытиями: номер строки не меняется от повторного входа.
@@ -2315,40 +2318,6 @@ def _place_keyboard(
             )
         if catalogs_row:
             rows.append(catalogs_row)
-        # Poster 2.6.2 §3.1: системный каталог глазами площадки. Строка идёт
-        # после «Кирпичиков» и после строки справочников: существующий
-        # контракт раскладки (rows[1]/rows[2], навигация и max 2 в ряду) не
-        # сдвигается, а новая кнопка остаётся в блоке действий места.
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    tr("buttons.admin.sistemnye_kirpichiki"),
-                    callback_data=f"adm_pbricks:{details.place_id}",
-                )
-            ]
-        )
-        # Poster 2.6.2 §3.3: фототека площадки — отдельная строка в блоке
-        # действий места. Раскладка не меняется: одна кнопка в строке, а
-        # навигация и последние административные строки остаются на месте.
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    tr("buttons.admin.foto_ploschadki"),
-                    callback_data=f"adm_pfotos:{details.place_id}",
-                )
-            ]
-        )
-        # Poster 2.6.2 §5.2: редактор эмодзи площадки. Строка идёт в блоке
-        # действий места (после фототеки), не сдвигая навигацию и последние
-        # административные строки контракта E4; подпись не сокращается.
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    tr("buttons.admin.izmenit_emodzi"),
-                    callback_data=f"adm_pemoji:{details.place_id}",
-                )
-            ]
-        )
     # Poster 2.5 A3: админ-действия карточки сведены к одной точке входа.
     # Суперадмин без администратора сразу назначает; замена, снятие и
     # передача прав живут в подразделе «Управление администратором».
@@ -3207,8 +3176,22 @@ def _edit_menu_content(
                 "🗑", callback_data=f"adm_edit_url_delete:{details.place_id}"
             )
         )
-    rows.append(
-        [InlineKeyboardButton(tr("buttons.nav.back"), callback_data="adm_cancel")]
+    rows.extend(
+        [
+            [
+                InlineKeyboardButton(
+                    tr("buttons.admin.izmenit_emodzi"),
+                    callback_data=f"adm_pemoji:{details.place_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    tr("buttons.admin.foto_ploschadki"),
+                    callback_data=f"adm_pfotos:{details.place_id}",
+                )
+            ],
+            [InlineKeyboardButton(tr("buttons.nav.back"), callback_data="adm_cancel")],
+        ]
     )
     return text, InlineKeyboardMarkup(rows)
 
@@ -7662,7 +7645,8 @@ async def handle_place_bricks_open(
     user_id = ctx.user(update).id
     state = load_admin_session(user_id)
     if state is None or state.get("phase") not in {
-        "place",
+        "place",  # Старые карточки: совместимость в рамках той же площадки.
+        "brick_list",
         "place_brick_list",
         "place_brick_card",
         "place_brick_description_input",
@@ -7671,6 +7655,9 @@ async def handle_place_bricks_open(
         return
 
     if data.startswith("adm_pbricks_page:"):
+        if state.get("phase") != "place_brick_list":
+            await _stale(update)
+            return
         place_id = state.get("brick_place_id")
         offset = _brick_callback_id(data)
         if offset is None or not isinstance(place_id, int):
@@ -7697,6 +7684,15 @@ async def handle_place_bricks_open(
         # `adm_pbricks` без id — вход из карточки места: место уже выбрано.
         place_id = state.get("place_id")
     if not isinstance(place_id, int) or isinstance(place_id, bool):
+        await _stale(update)
+        return
+    if state.get("phase") == "brick_list":
+        expected = (
+            state.get("brick_place_id") if state.get("brick_scope") == "place" else None
+        )
+    else:
+        expected = state.get("place_id")
+    if place_id != expected:
         await _stale(update)
         return
     session = SessionLocal()
@@ -7933,7 +7929,7 @@ async def handle_place_brick_description_text(
 async def handle_place_brick_back(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """«◀️ Назад»: карточка → список области, список → карточка места."""
+    """«◀️ Назад»: карточка → системные кирпичики → кирпичики площадки."""
     query = ctx.query(update)
     state = load_admin_session(ctx.user(update).id)
     if state is None or state.get("phase") not in {
@@ -7949,7 +7945,8 @@ async def handle_place_brick_back(
         state.pop("place_brick_page", None)
         state.pop("place_brick_id", None)
         if isinstance(place_id, int) and not isinstance(place_id, bool):
-            state["phase"] = "place"
+            state["phase"] = "brick_list"
+            state["brick_scope"] = "place"
             state["place_id"] = place_id
         else:
             state.clear()
@@ -7995,7 +7992,8 @@ async def handle_place_photos_open(
     user_id = ctx.user(update).id
     state = load_admin_session(user_id)
     if state is None or state.get("phase") not in {
-        "place",
+        "place",  # Совместимость с кнопками старого экрана.
+        "edit_menu",
         "place_photo_intro",
         "place_photo_list",
         "place_photo_delete_confirm",
@@ -8004,6 +8002,9 @@ async def handle_place_photos_open(
         return
 
     if data.startswith("adm_pfotos_page:"):
+        if state.get("phase") != "place_photo_list":
+            await _stale(update)
+            return
         place_id = state.get("photo_place_id")
         offset = _brick_callback_id(data)
         if (
@@ -8039,6 +8040,9 @@ async def handle_place_photos_open(
         return
     if not allowed:
         await query.answer(DENIED_ALERT, show_alert=True)
+        return
+    if state.get("place_id") != place_id:
+        await _stale(update)
         return
     await query.answer()
     state["phase"] = "place_photo_list"
@@ -8158,7 +8162,7 @@ async def handle_place_photo_delete_confirm(
 async def handle_place_photo_back(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """«◀️ Назад»: список → карточка места, объяснение/удаление → список."""
+    """«◀️ Назад»: список → редактирование места, объяснение/удаление → список."""
     query = ctx.query(update)
     user_id = ctx.user(update).id
     state = load_admin_session(user_id)
@@ -8176,7 +8180,7 @@ async def handle_place_photo_back(
         state.pop("place_photo_id", None)
         state.pop("photo_place_id", None)
         if place_id is not None:
-            state["phase"] = "place"
+            state["phase"] = "edit_menu"
             state["place_id"] = place_id
         else:
             state.clear()
@@ -8222,13 +8226,17 @@ async def handle_place_emoji_open(
     user_id = ctx.user(update).id
     state = load_admin_session(user_id)
     if state is None or state.get("phase") not in {
-        "place",
+        "place",  # Совместимость с кнопками старого экрана.
+        "edit_menu",
         "place_emoji_picker",
     }:
         await _stale(update)
         return
 
     if data.startswith("adm_pemoji_page:"):
+        if state.get("phase") != "place_emoji_picker":
+            await _stale(update)
+            return
         place_id = _place_emoji_place_id(state)
         page = _brick_callback_id(data)
         if page is None or place_id is None:
@@ -8328,7 +8336,7 @@ async def _apply_place_emoji(
     finally:
         session.close()
     await query.answer()
-    state["phase"] = "place"
+    state["phase"] = "edit_menu"
     state["place_id"] = place_id
     state.pop("emoji_place_id", None)
     state.pop("emoji_page", None)
@@ -8353,7 +8361,7 @@ async def handle_place_emoji_random(
 async def handle_place_emoji_back(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """«◀️ Назад»: карточка места, эмодзи не меняется."""
+    """«◀️ Назад»: меню редактирования, эмодзи не меняется."""
     query = ctx.query(update)
     user_id = ctx.user(update).id
     state = load_admin_session(user_id)
@@ -8365,7 +8373,7 @@ async def handle_place_emoji_back(
     state.pop("emoji_place_id", None)
     state.pop("emoji_page", None)
     if place_id is not None:
-        state["phase"] = "place"
+        state["phase"] = "edit_menu"
         state["place_id"] = place_id
     else:
         state.clear()

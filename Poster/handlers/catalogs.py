@@ -150,7 +150,7 @@ def _save_state(user_id: int, state: dict) -> bool:
     return screen.save_payload_key(user_id, PAYLOAD_KEY, stored)
 
 
-def _clear_state(user_id: int) -> None:
+def clear_catalog_session(user_id: int) -> None:
     screen.save_payload_key(user_id, PAYLOAD_KEY, None)
 
 
@@ -1016,7 +1016,7 @@ async def _go_home(
     user_id = ctx.user(update).id
     place_id = state["place_id"]
     pick_page = _int_or_zero(state.get("pick_page"))
-    _clear_state(user_id)
+    clear_catalog_session(user_id)
     if place_id is not None:
         from admin_state import load_admin_session
         from handlers.admin import _render_phase as render_admin_phase
@@ -1218,7 +1218,7 @@ async def _show_denied(
     """Права пропали между экраном и вводом: закрываем сценарий."""
     user_id = ctx.user(update).id
     state.pop("_user_id", None)
-    _clear_state(user_id)
+    clear_catalog_session(user_id)
     user_data = ctx.data(context)
     if screen.screen_ref(user_data) is None:
         screen.hydrate_screen_ref(user_data, user_id)

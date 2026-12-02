@@ -19,6 +19,7 @@ Telegram (ссылка сразу уходит в буфер обмена, бе�
 from __future__ import annotations
 
 import logging
+from html import escape
 
 from sqlalchemy.orm import Session
 from telegram import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
@@ -30,6 +31,18 @@ from utils.deep_links import deep_link
 from utils.ui_texts import tr
 
 logger = logging.getLogger(__name__)
+
+
+def invite_url_text(link: str) -> str:
+    """Видимый URL для HTML-экрана; Telegram сам распознаёт ссылку."""
+    return tr("places.invite.link", link=escape(link))
+
+
+def invite_copy_button(label: str, link: str) -> InlineKeyboardButton | None:
+    """Нативное копирование без перехода, callback и отправки сообщения."""
+    if not 1 <= len(link) <= InlineKeyboardButtonLimit.MAX_COPY_TEXT:
+        return None  # Не обрезаем ссылку: текстовый URL остаётся доступен.
+    return InlineKeyboardButton(label, copy_text=CopyTextButton(text=link))
 
 
 async def invite_content(
@@ -62,29 +75,15 @@ async def invite_content(
     link = await deep_link(context, token) if token else None
     if link:
         blocks.append(tr("places.invite.instruction"))
-        blocks.append(tr("places.invite.link", link=link))
+        blocks.append(invite_url_text(link))
     else:
         blocks.append(tr("places.invite.no_link"))
 
     rows: list[list[InlineKeyboardButton]] = []
-    # §8.3: CopyTextButton принимает 1–256 символов. Ссылка короче в разы
-    # (username бота + 22-символьный payload), но при неожиданно длинном
-    # username кнопка не показывается целиком — обрезать URL нельзя.
-    if link and len(link) <= InlineKeyboardButtonLimit.MAX_COPY_TEXT:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    tr("buttons.places.invite_copy"),
-                    copy_text=CopyTextButton(text=link),
-                )
-            ]
-        )
-    elif link:
-        logger.warning(
-            "Ссылка площадки %s длиннее %s символов — кнопка копирования скрыта",
-            details.place_id,
-            InlineKeyboardButtonLimit.MAX_COPY_TEXT,
-        )
+    if link:
+        copy = invite_copy_button(tr("buttons.places.invite_copy"), link)
+        if copy is not None:
+            rows.append([copy])
     rows.append(
         [
             InlineKeyboardButton(

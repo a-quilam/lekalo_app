@@ -21,7 +21,12 @@ import json
 import logging
 from typing import Any
 
-from telegram import LinkPreviewOptions, Message, ReplyKeyboardRemove
+from telegram import (
+    LinkPreviewOptions,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
@@ -87,6 +92,7 @@ async def render_screen(
     reply_markup=None,
     *,
     user_id: int | None = None,
+    contact_input: bool = False,
 ) -> None:
     """
     Рисует экран: правит существующее сообщение, при неудаче создаёт новое.
@@ -103,6 +109,8 @@ async def render_screen(
     в user_data его уже нет (см. `drop_rich_temp`).
     """
     bot = context.bot
+    if not contact_input:
+        await hide_contact_keyboard(bot, user_data, user_id, chat_id)
     # уход с Rich-экрана: временное сообщение больше не нужно
     await drop_rich_temp(bot, chat_id, user_data, user_id)
     ref = screen_ref(user_data)
@@ -328,14 +336,79 @@ async def cleanup_preview(
 # —— reply-клавиатура клиента (R1, дефект №23) ——————————————————————————
 
 
+CONTACT_KEY = "contact_reply_keyboard"
+CONTACT_BUTTON = tr("wizard.contact.button")
+
+
+def contact_prompt(user_data: dict, user_id: int, chat_id: int) -> dict | None:
+    # Cache negative lookups too: ordinary screen transitions need no DB read.
+    if CONTACT_KEY not in user_data:
+        user_data[CONTACT_KEY] = (load_payload(user_id) or {}).get(CONTACT_KEY)
+    prompt = user_data[CONTACT_KEY]
+    return (
+        prompt if isinstance(prompt, dict) and prompt.get("chat") == chat_id else None
+    )
+
+
+async def show_contact_keyboard(update, context, target: dict) -> None:
+    chat = ctx.chat(update)
+    if chat.type != "private":
+        return
+    data, user_id = ctx.data(context), ctx.user(update).id
+    if contact_prompt(data, user_id, chat.id):
+        await hide_contact_keyboard(context.bot, data, user_id, chat.id, force=True)
+    try:
+        msg = await context.bot.send_message(
+            chat_id=chat.id,
+            text=tr("wizard.contact.prompt"),
+            reply_markup=ReplyKeyboardMarkup([[CONTACT_BUTTON]], resize_keyboard=True),
+            disable_notification=True,
+        )
+    except TelegramError as exc:
+        logger.info("Contact keyboard unavailable: %s", exc)
+        return  # Manual input and inline navigation remain available.
+    data[CONTACT_KEY] = {"chat": chat.id, "message": msg.message_id, "target": target}
+    save_payload_key(user_id, CONTACT_KEY, data[CONTACT_KEY])
+
+
+async def hide_contact_keyboard(bot, data, user_id, chat_id, *, force=False) -> None:
+    if user_id is None:
+        return
+    prompt = contact_prompt(data, user_id, chat_id)
+    if not prompt:
+        return
+    try:
+        msg = await bot.send_message(
+            chat_id=chat_id,
+            text=LEGACY_KEYBOARD_RESET_TEXT,
+            reply_markup=ReplyKeyboardRemove(),
+            disable_notification=True,
+        )
+    except TelegramError as exc:
+        logger.info("Contact keyboard removal failed: %s", exc)
+        if prompt:
+            # Retry on the next exit, but never accept a press for a closed field.
+            prompt.pop("target", None)
+            save_payload_key(user_id, CONTACT_KEY, prompt)
+        return
+    ids = [msg.message_id]
+    if prompt:
+        ids.append(prompt["message"])
+        if "hint" in prompt:
+            ids.append(prompt["hint"])
+        data[CONTACT_KEY] = None
+        save_payload_key(user_id, CONTACT_KEY, None)
+    data[LEGACY_KEYBOARD_RESET_KEY] = True
+    await cleanup_messages(bot, chat_id, ids)
+
+
 async def drop_legacy_reply_keyboard(
     update: Any, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
     """
     Убирает «прилипшую» reply-клавиатуру старых версий бота.
 
-    В актуальном коде `ReplyKeyboardMarkup` нигде не отправляется, поэтому
-    кнопки «Создать пост»/«Черновики» остались только у клиентов, которые
+    Кнопки «Создать пост»/«Черновики» остались только у клиентов, которые
     пользовались прежними версиями: Telegram хранит клавиатуру у себя, пока
     бот не пришлёт `ReplyKeyboardRemove`.
 
@@ -347,13 +420,17 @@ async def drop_legacy_reply_keyboard(
     Любая ошибка Telegram логируется и не ломает вход.
 
     Повторно не отправляется: Telegram держит клавиатуру, пока бот не пришлёт
-    новый `ReplyKeyboardMarkup`, а актуальный код его не отправляет вовсе —
-    поэтому одного снятия на клиента достаточно (признак в user_data).
+    новый `ReplyKeyboardMarkup`. У временной кнопки контакта отдельный цикл.
     """
     user_data = ctx.data(context)
+    chat_id = ctx.chat(update).id
+    user_id = ctx.user(update).id
+    if contact_prompt(user_data, user_id, chat_id):
+        # One removal closes both keyboards, including after a cold start.
+        await hide_contact_keyboard(context.bot, user_data, user_id, chat_id)
+        return
     if user_data.get(LEGACY_KEYBOARD_RESET_KEY):
         return
-    chat_id = ctx.chat(update).id
     try:
         message = await context.bot.send_message(
             chat_id=chat_id,

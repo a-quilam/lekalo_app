@@ -1098,7 +1098,7 @@ class ReportCommandsTests(unittest.TestCase):
     """Требования 18–19: публичный список команд и отсутствие fallback."""
 
     @scenario_test
-    async def test_18_post_init_publishes_only_report(self, h) -> None:
+    async def test_18_post_init_publishes_private_commands(self, h) -> None:
         self.assertIs(h.app.post_init, bot_module.post_init_application)
         with patch.object(
             bot_module, "post_init_announcement_cleanup", new=AsyncMock()
@@ -1107,13 +1107,20 @@ class ReportCommandsTests(unittest.TestCase):
         self.assertEqual(cleanup.await_count, 1, "post_init не выполнил вторую задачу")
 
         published = [call for call in h.calls if call["type"] == "set_my_commands"]
-        self.assertEqual(len(published), 1, "список команд не опубликован")
-        commands = published[0]["args"][0]
-        self.assertEqual(
-            [(command.command, command.description) for command in commands],
-            [("report", cat.text("report.command.description"))],
-        )
-        self.assertIsInstance(commands[0], BotCommand)
+        self.assertEqual(len(published), 2)
+        for call, language in zip(published, (None, "ru"), strict=True):
+            commands = call["args"][0]
+            self.assertEqual(call["scope"].to_dict(), {"type": "all_private_chats"})
+            self.assertEqual(call["language_code"], language)
+            self.assertEqual(
+                [(command.command, command.description) for command in commands],
+                [
+                    ("new_anounce", "Создать анонс"),
+                    ("start", "Главное меню"),
+                    ("report", cat.text("report.command.description")),
+                ],
+            )
+            self.assertIsInstance(commands[0], BotCommand)
 
     @scenario_test
     async def test_19_report_never_falls_back_to_unknown_command(self, h) -> None:

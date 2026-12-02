@@ -161,6 +161,7 @@ def _emoji_callback(h: Harness) -> str:
 
 async def _open_picker(h: Harness, place_id: int, *, tg: int = ADMIN_TG) -> None:
     await _open_admin_card(h, place_id, tg=tg)
+    await h.callback(f"adm_edit_place:{place_id}", user_id=tg)
     await h.callback(_emoji_callback(h), user_id=tg)
 
 
@@ -243,6 +244,8 @@ class PlaceEmojiEditorTests(unittest.TestCase):
         place_id = _make_place(h)
 
         await _open_admin_card(h, place_id)
+        self.assertNotIn(f"adm_pemoji:{place_id}", _callbacks(h))
+        await h.callback(f"adm_edit_place:{place_id}", user_id=ADMIN_TG)
         self.assertIn(f"adm_pemoji:{place_id}", _callbacks(h))
         self.assertIn(cat.text("buttons.admin.izmenit_emodzi"), _labels(h))
 
@@ -293,6 +296,7 @@ class PlaceEmojiEditorTests(unittest.TestCase):
         self.assertEqual(_emoji_in_db(h, place_id), chosen)
         self.assertNotIn("adm_pemoji_page:", _callbacks(h), "пикер не закрылся")
         self.assertIn(f"adm_pemoji:{place_id}", _callbacks(h), "это не карточка места")
+        await h.callback("adm_cancel", user_id=ADMIN_TG)
         self.assertIn(chosen, h.screen_text())
 
     @scenario_test
@@ -306,6 +310,7 @@ class PlaceEmojiEditorTests(unittest.TestCase):
 
         stored = _emoji_in_db(h, place_id)
         self.assertIn(stored, PLACE_EMOJI_CHOICES, f"вне набора: {stored!r}")
+        await h.callback("adm_cancel", user_id=ADMIN_TG)
         self.assertIn(stored, h.screen_text(), "карточка показывает старое значение")
 
     @scenario_test
@@ -315,11 +320,16 @@ class PlaceEmojiEditorTests(unittest.TestCase):
         _set_emoji_raw(h, place_id, "🌿")
         await _open_picker(h, place_id)
 
+        await h.restart()
         await h.callback("adm_pemoji_back", user_id=ADMIN_TG)
 
         self.assertEqual(_emoji_in_db(h, place_id), "🌿")
-        self.assertIn("🌿", h.screen_text())
+        cat.assert_shows(
+            self, h.screen_text(), "admin.build.redaktirovanie_mesta_nazvanie"
+        )
         self.assertIn(f"adm_pemoji:{place_id}", _callbacks(h))
+        await h.callback("adm_cancel", user_id=ADMIN_TG)
+        self.assertIn("🌿", h.screen_text())
 
     @scenario_test
     async def test_stranger_and_forged_callback_are_refused(self, h: Harness) -> None:
@@ -357,6 +367,7 @@ class PlaceEmojiEditorTests(unittest.TestCase):
 
         self.assertEqual(_emoji_in_db(h, place_id), chosen)
         self.assertEqual(_internal_errors(h), [])
+        await h.callback("adm_cancel", user_id=ADMIN_TG)
         self.assertIn(chosen, h.screen_text())
 
     @scenario_test

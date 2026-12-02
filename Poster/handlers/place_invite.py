@@ -125,7 +125,12 @@ async def open_invite_payload(
     if payload is None:
         return None
 
+    from handlers.catalogs import clear_catalog_session
+    from handlers.report import leave_private_form
+
     user_id = ctx.user(update).id
+    leave_private_form(update)
+    clear_catalog_session(user_id)
     invite = None
     session = SessionLocal()
     try:
@@ -167,8 +172,10 @@ async def _render_invalid(
     update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int
 ) -> None:
     """Понятное сообщение и главное меню: ссылка не сработала."""
+    from handlers.announcement_wizard import leave_announcement
     from handlers.main_menu import main_menu_keyboard
 
+    await leave_announcement(update, context)
     await screen.reanchor_screen(update, context)
     clear_place_session(user_id)
     clear_admin_session(user_id)
