@@ -1428,10 +1428,13 @@ def _manage_list_content(
     if nav:
         rows.append(nav)
     rows.append(
-        [InlineKeyboardButton(tr("buttons.places.search"), callback_data="plm_search")]
-    )
-    rows.append(
-        [InlineKeyboardButton(tr("buttons.places.add"), callback_data="plm_add")]
+        # ТЗ §1.1: «Найти место» и «Добавить место» — одной строкой.
+        [
+            InlineKeyboardButton(
+                tr("buttons.places.search"), callback_data="plm_search"
+            ),
+            InlineKeyboardButton(tr("buttons.places.add"), callback_data="plm_add"),
+        ]
     )
     rows.append([InlineKeyboardButton(tr("buttons.nav.back"), callback_data="manage")])
     return text, InlineKeyboardMarkup(rows)
@@ -1595,14 +1598,15 @@ def _manage_card_content(
             )
         ]
     )
-    rows.append(
-        [InlineKeyboardButton(tr("buttons.places.k_spisku"), callback_data="plm_back")]
-    )
+    # ТЗ §2.1: «К списку» и «В меню» — одной строкой, действия прежние.
     rows.append(
         [
             InlineKeyboardButton(
+                tr("buttons.places.k_spisku"), callback_data="plm_back"
+            ),
+            InlineKeyboardButton(
                 tr("buttons.admin.glavnoe_menyu"), callback_data="main_menu"
-            )
+            ),
         ]
     )
     return "\n".join(lines), InlineKeyboardMarkup(rows)
