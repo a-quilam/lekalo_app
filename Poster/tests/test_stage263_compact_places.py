@@ -38,7 +38,7 @@ from datetime import timedelta
 
 from models import Place, utcnow
 from place_state import load_place_session
-from place_store import create_place, normalize_place_name
+from place_store import create_place
 from tests import ui_texts_expect as cat
 from tests.integration_harness import (
     DEFAULT_USER_ID,
@@ -122,6 +122,7 @@ def _seed_places(h: Harness, count: int, *, prefix: str = "Зал компакт
 def _soft_delete(h: Harness, place_id: int) -> None:
     with h.session_factory() as session:
         place = session.get(Place, place_id)
+        assert place is not None
         place.deleted_at = utcnow() - timedelta(minutes=1)
         session.commit()
 
@@ -200,7 +201,9 @@ class ManageListCompactTests(unittest.TestCase):
         await h.callback("plm_page:5")
         self.assertEqual(_nav_labels(h), ["2/2"])
         self.assertEqual(len(_callbacks(h, "plm_open:")), 1)
-        self.assertEqual(_callbacks(h, "plm_page:"), ["plm_page:0"], "лишней страницы нет")
+        self.assertEqual(
+            _callbacks(h, "plm_page:"), ["plm_page:0"], "лишней страницы нет"
+        )
 
     @scenario_test
     async def test_eleven_places_three_pages_with_numbers(self, h: Harness) -> None:
@@ -301,7 +304,9 @@ class ManageSearchRouteTests(unittest.TestCase):
     """§1.3: маршрут `страница 3 → поиск → результат → Назад`."""
 
     @scenario_test
-    async def test_page3_search_route_preserves_query_and_page(self, h: Harness) -> None:
+    async def test_page3_search_route_preserves_query_and_page(
+        self, h: Harness
+    ) -> None:
         _seed_places(h, 11, prefix="Поисковый зал")
         await h.text("/start")
         await h.callback("manage_places")
@@ -378,7 +383,9 @@ class ViewCardCompactTests(unittest.TestCase):
             _callbacks(h, "plm_admin_request:"), "потеряна кнопка «Я админ места»"
         )
         # Никаких административных действий у не-управляющего быть не должно.
-        self.assertEqual(_callbacks(h, "adm_"), [], "не-управляющему не дают admin-кнопок")
+        self.assertEqual(
+            _callbacks(h, "adm_"), [], "не-управляющему не дают admin-кнопок"
+        )
 
     @scenario_test
     async def test_card_back_returns_to_page3(self, h: Harness) -> None:
