@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -163,9 +164,21 @@ def regenerate_invite(
     """
     Перевыпуск: прежняя действующая ссылка отзывается, выдаётся новая.
 
+    Права, отзыв и вставка идут в одной УДЕРЖИВАЕМОЙ транзакции: коллизия
+    токена её не откатывает — вставка повторяется с новым случайным токеном,
+    причём игнорируется только конфликт уникального индекса токена
+    (`ON CONFLICT (token) DO NOTHING`); прочие ошибки базы не ретраются.
+    Прежняя действующая ссылка никогда не возвращается как результат
+    перевыпуска: при исчерпании попыток или любой другой ошибке транзакция
+    откатывается целиком, и она остаётся действующей. Снимок ссылки строится
+    до фиксации транзакции.
+
     Отозванная строка остаётся аудитом и больше не открывает конструктор.
     """
     actor = _require_manager(session, actor_telegram_user_id, place_id)
+    details = get_place_details(session, place_id)
+    if details is None:  # pragma: no cover — _require_manager уже проверил место
+        raise PlaceInviteError("Площадка не найдена.")
     try:
         session.execute(
             update(PlaceInviteLink)
@@ -175,11 +188,26 @@ def regenerate_invite(
             )
             .values(revoked_at=utcnow())
         )
-        link = _create_link(session, place_id=place_id, created_by_user_id=actor.id)
+        view: InviteLinkView | None = None
+        for _attempt in range(MAX_TOKEN_ATTEMPTS):
+            view = _try_insert_link(
+                session,
+                place_id=place_id,
+                actor_id=actor.id,
+                place_name=details.canonical_name,
+            )
+            if view is not None:
+                break
+        if view is None:
+            raise PlaceInviteError(
+                "Не удалось выдать ссылку из-за одновременной записи."
+            )
+        session.commit()
     except Exception:
         session.rollback()
         raise
-    return link
+    logger.info("Перевыпущена ссылка на создание анонса площадки %s.", place_id)
+    return view
 
 
 def open_invite(session: Session, token: object) -> InviteOpenResult:
@@ -268,3 +296,45 @@ def _create_link(
     raise PlaceInviteError(
         "Не удалось выдать ссылку из-за одновременной записи."
     ) from last_error
+
+
+def _try_insert_link(
+    session: Session,
+    *,
+    place_id: int,
+    actor_id: int,
+    place_name: str,
+) -> InviteLinkView | None:
+    """
+    Одна попытка вставки внутри УДЕРЖИВАЕМОЙ транзакции (без commit/rollback).
+
+    Возвращает снимок новой ссылки, построенный ДО фиксации; `None` —
+    коллизия токена: `ON CONFLICT (token) DO NOTHING` не вставил строку,
+    и вызывающий повторяет попытку с новым случайным токеном. Конфликт
+    адресован именно уникальному индексу токена; прочие нарушения
+    уникальности (например, «одна действующая ссылка на площадку») и
+    остальные ошибки базы не перехватываются и не ретраются.
+    """
+    token = generate_token()
+    created_at = utcnow()
+    result = session.execute(
+        sqlite_insert(PlaceInviteLink)
+        .values(
+            token=token,
+            place_id=place_id,
+            created_by_user_id=actor_id,
+            created_at=created_at,
+        )
+        .on_conflict_do_nothing(index_elements=["token"])
+        .returning(PlaceInviteLink.id)
+    )
+    new_id = result.scalar()
+    if new_id is None:
+        return None
+    return InviteLinkView(
+        link_id=int(new_id),
+        token=token,
+        place_id=place_id,
+        place_name=place_name,
+        created_at=created_at,
+    )
