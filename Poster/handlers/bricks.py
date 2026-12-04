@@ -1974,7 +1974,7 @@ async def open_bricks(
     clear_place_session(user_id)
     clear_admin_session(user_id)
     clear_template_session(user_id)
-    state = load_brick_session(user_id)
+    state = load_brick_session(user_id, resume=True)
     if not isinstance(state, dict) or state.get("phase") not in PHASES:
         state = _new_hub(hub_origin=origin)
     elif origin is not None:

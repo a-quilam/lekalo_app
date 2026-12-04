@@ -57,7 +57,7 @@ from announcement_wizard import (
     AnnouncementNotFoundError,
     AnnouncementValueError,
 )
-from models import AnnouncementDraft, utcnow
+from models import AnnouncementDraft, User, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +234,25 @@ def get_active_instance(session: Session, draft_id: int) -> AnnouncementInstance
         )
     ).first()
     return None if row is None else _view(row)
+
+
+def list_chat_active_instances(
+    session: Session, *, telegram_user_id: int, chat_id: int
+) -> list[AnnouncementInstance]:
+    """Active controls owned by this user in the current chat, even after restart."""
+    rows = session.execute(
+        select(announcement_instances)
+        .join(
+            AnnouncementDraft, AnnouncementDraft.id == announcement_instances.c.draft_id
+        )
+        .join(User, User.id == AnnouncementDraft.author_user_id)
+        .where(
+            User.telegram_user_id == telegram_user_id,
+            announcement_instances.c.chat_id == chat_id,
+            announcement_instances.c.status == STATUS_ACTIVE,
+        )
+    )
+    return [_view(row) for row in rows]
 
 
 def list_instances(session: Session, draft_id: int) -> list[AnnouncementInstance]:

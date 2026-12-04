@@ -36,6 +36,7 @@ from typing import Any, Callable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     BaseHandler,
     CallbackQueryHandler,
@@ -7386,6 +7387,8 @@ async def _show_media_preview(
         if partial:
             old = [int(mid) for mid in (user_data.get("preview_messages") or [])]
             screen.track_preview(user_data, old + partial)
+            # /menu must not delete an incomplete attempt.
+            user_data.pop(screen.PREVIEW_CHAT_KEY, None)
         logger.exception("Не удалось показать предпросмотр вложений: %s", exc)
         return False, tr("wizard.show_media_preview.ne_udalos_pokazat_predprosmotr")
     await screen.replace_preview(context, ctx.chat(update).id, user_data, message_ids)
@@ -8089,7 +8092,7 @@ async def _attach_instance_keyboard(
         )
 
 
-async def _archive_instance_controls(bot, chat_id: int, instance) -> None:
+async def _archive_instance_controls(bot, chat_id: int, instance) -> bool:
     """
     Снимает управление с прежнего активного экземпляра (spec §30 п.4–5).
 
@@ -8098,13 +8101,25 @@ async def _archive_instance_controls(bot, chat_id: int, instance) -> None:
     Обе операции best-effort: Telegram не удаляет старые сообщения и не
     всегда даёт править клавиатуру, а доставка новой версии уже состоялась.
     """
+    success = True
     panel_id = getattr(instance, "panel_message_id", None)
     if panel_id and int(panel_id) > 0:
         try:
             await delivery.call_telegram(
                 lambda: bot.delete_message(chat_id=chat_id, message_id=panel_id)
             )
+        except TelegramError:
+            # Old panels may be too old to delete but can still be deactivated.
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=panel_id, reply_markup=None
+                )
+            except BadRequest:
+                pass  # Telegram says the markup edit is not possible.
+            except TelegramError:
+                success = False
         except Exception as exc:  # noqa: BLE001 — панель лишь UI архивного снимка
+            success = False
             logger.info(
                 "Панель архивного экземпляра #%s не удалена: %s", instance.id, exc
             )
@@ -8122,17 +8137,21 @@ async def _archive_instance_controls(bot, chat_id: int, instance) -> None:
                 )
     message_id = delivery.caption_message_id(instance.message_ids)
     if message_id is None:
-        return
+        return success
     try:
         await delivery.call_telegram(
             lambda: bot.edit_message_reply_markup(
                 chat_id=chat_id, message_id=message_id, reply_markup=None
             )
         )
+    except BadRequest:
+        pass
     except Exception as exc:  # noqa: BLE001 — кнопки архивного снимка не критичны
+        success = False
         logger.info(
             "Клавиатура архивного экземпляра #%s не снята: %s", instance.id, exc
         )
+    return success
 
 
 async def _apply_in_place_change(
@@ -9366,13 +9385,45 @@ async def _archive_published_controls(
 
 
 async def leave_announcement(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-    """Закрывает управление и ожидание ввода, не изменяя сам анонс."""
-    await _archive_published_controls(update, context)
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    suspended_instances: list[int] | None = None,
+) -> list[int]:
+    """Close editing without changing content; return pending control cleanup."""
+    retry: list[int] = []
+    if suspended_instances is None:
+        await _archive_published_controls(update, context)
+    else:
+        # /menu holds the album lock, so it cannot interrupt a send in flight.
+        # Accepted photos are already in SQLite; user input messages stay put.
+        data = ctx.data(context)
+        wizard_photos.cancel_pending_task(data)
+        data.pop(wizard_photos.PENDING_ALBUM_KEY, None)
+        data.pop(wizard_photos.PENDING_RESULT_KEY, None)
+        data.pop(BATCH_INPUTS_KEY, None)
+        chat_id = ctx.chat(update).id
+        for instance_id in suspended_instances:
+            try:
+                with SessionLocal() as session:
+                    instance = get_instance(session, instance_id)
+                    if instance is None or instance.chat_id != chat_id:
+                        continue
+                    if instance.is_active:
+                        archive_instance(session, instance.id)
+                # The ID was committed with the new menu. Retry even if the
+                # instance was archived before a crash or network failure.
+                if not await _archive_instance_controls(context.bot, chat_id, instance):
+                    retry.append(instance_id)
+            except Exception as exc:  # noqa: BLE001 — /menu remains usable
+                logger.warning(
+                    "Не удалось закрыть старое управление: %s", type(exc).__name__
+                )
+                retry.append(instance_id)
     _clear_ui(context)
     drop_resume_snapshot(update, context)
     forget_conversation_state(update, context)
+    return retry
 
 
 async def _exit_to_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:

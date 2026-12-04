@@ -7,6 +7,7 @@ from telegram import BotCommand, BotCommandScopeAllPrivateChats, Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -29,7 +30,7 @@ from handlers.announcement_wizard import (
 )
 from handlers.bricks import bricks_handlers
 from handlers.catalogs import catalog_handlers
-from handlers.main_menu import main_menu_handlers
+from handlers.main_menu import guard_retired_screens, main_menu_handlers, menu_command
 from handlers.noop import noop_handlers
 from handlers.places import open_place_picker, places_handlers
 from handlers.report import report_handlers
@@ -78,6 +79,12 @@ POLLING_GET_UPDATES_POOL_TIMEOUT = 5.0
 # -1 — бесконечный retry bootstrap: недоступный Telegram при старте больше
 # не убивает процесс, а systemd Restart остаётся последней линией защиты.
 POLLING_BOOTSTRAP_RETRIES = -1
+
+
+async def ignore_menu_keyboard_reset(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Leave the old keyboard intact until /menu has actually succeeded."""
 
 
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -202,7 +209,7 @@ async def post_init_set_my_commands(application: Application) -> None:
     """Личное меню и русское переопределение; глобальное меню не меняем."""
     commands = [
         BotCommand("new_anounce", tr("commands.new_anounce")),
-        BotCommand("start", tr("commands.start")),
+        BotCommand("menu", tr("commands.menu")),
         BotCommand("report", tr("report.command.description")),
     ]
     for language_code in (None, "ru"):
@@ -282,7 +289,18 @@ def build_application() -> Application:
     # выполняется до сценариев, не отвечает в чат и не меняет порядок групп 0.
     application.add_handler(TypeHandler(Update, track_user), group=-1)
 
-    # Commands always leave the contact keyboard (also future picker commands).
+    application.add_handler(CallbackQueryHandler(guard_retired_screens), group=-3)
+    application.add_handler(
+        CommandHandler("menu", menu_command, filters=filters.ChatType.PRIVATE)
+    )
+    # /menu tears down keyboards only after the new screen is committed.
+    # Its own command handler consumes the update in group 0.
+    application.add_handler(
+        CommandHandler(
+            "menu", ignore_menu_keyboard_reset, filters=filters.ChatType.PRIVATE
+        ),
+        group=-2,
+    )
     application.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & filters.COMMAND, dismiss_contact),
         group=-2,

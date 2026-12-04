@@ -1824,8 +1824,10 @@ async def open_places_manage(
     clear_admin_session(user_id)
     clear_brick_session(user_id)
     clear_template_session(user_id)
-    state = load_place_session(user_id)
-    if not isinstance(state, dict) or state.get("phase") not in MANAGE_LIST_PHASES:
+    state = load_place_session(user_id, resume=True)
+    if not isinstance(state, dict) or (
+        state.get("phase") not in MANAGE_LIST_PHASES and not state.get("manage_mode")
+    ):
         state = _new_manage()
     await _render_phase(update, context, state, drop_input=True)
 
@@ -2187,7 +2189,7 @@ async def open_places(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     clear_admin_session(ctx.user(update).id)
     clear_brick_session(ctx.user(update).id)
     clear_template_session(ctx.user(update).id)
-    state = load_place_session(ctx.user(update).id)
+    state = load_place_session(ctx.user(update).id, resume=True)
     if not isinstance(state, dict) or state.get("phase") not in PHASES:
         state = _new_hub()
     elif state.get("phase") in MANAGE_ONLY_PHASES:

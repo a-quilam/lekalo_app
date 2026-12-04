@@ -44,7 +44,7 @@ from announcement_store import (
 )
 from database import SessionLocal
 from place_photo_store import list_place_photos
-from utils import keyboard_layouts, pagination
+from utils import keyboard_layouts, pagination, screen
 from utils.tg_html import escape_html
 from utils.ui_texts import tr
 
@@ -660,7 +660,8 @@ def schedule_album_close(application, user_data: dict[str, Any], closer) -> None
         except asyncio.CancelledError:  # pragma: no cover — отмена штатная
             return
         try:
-            await closer()
+            async with screen.menu_lock(user_data):
+                await closer()
         except Exception as exc:  # noqa: BLE001 — шаг не должен ломать бота
             logger.exception("Не удалось закрыть партию фото: %s", exc)
 

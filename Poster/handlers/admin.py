@@ -4328,7 +4328,7 @@ async def open_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     clear_place_session(user_id)
     clear_brick_session(user_id)
     clear_template_session(user_id)
-    state = load_admin_session(user_id)
+    state = load_admin_session(user_id, resume=True)
     if not isinstance(state, dict) or state.get("phase") not in PHASES:
         state = _new_state()
     # Явный вход в кабинет — снова «список кабинета»: запомненный возврат в

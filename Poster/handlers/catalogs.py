@@ -76,6 +76,7 @@ from template_parser import (
 from utils import screen
 from utils import tg_context as ctx
 from utils.pagination import PAGE_SIZE, nav_keyboard_for_offset
+from utils.section_pause import PAUSED_KEY
 from utils.tg_html import FormattedText, capture_message_text, escape_html
 from utils.ui_texts import join_blocks, tr, tr_safe
 
@@ -124,11 +125,13 @@ BRICK_CODE_FOOTER = "подвал"
 # --- Состояние ---------------------------------------------------------------
 
 
-def _load_state(user_id: int) -> dict | None:
+def _load_state(user_id: int, *, resume: bool = False) -> dict | None:
     """Состояние раздела из payload; битое значение считается отсутствующим."""
     payload = screen.load_payload(user_id) or {}
     state = payload.get(PAYLOAD_KEY)
     if not isinstance(state, dict):
+        return None
+    if state.get(PAUSED_KEY) and not resume:
         return None
     if state.get("kind") not in KINDS:
         return None
@@ -150,8 +153,16 @@ def _save_state(user_id: int, state: dict) -> bool:
     return screen.save_payload_key(user_id, PAYLOAD_KEY, stored)
 
 
+def pause_catalog(payload: dict) -> None:
+    state = payload.get(PAYLOAD_KEY)
+    if isinstance(state, dict):
+        state[PAUSED_KEY] = True
+
+
 def clear_catalog_session(user_id: int) -> None:
-    screen.save_payload_key(user_id, PAYLOAD_KEY, None)
+    stored = (screen.load_payload(user_id) or {}).get(PAYLOAD_KEY)
+    if not isinstance(stored, dict) or not stored.get(PAUSED_KEY):
+        screen.save_payload_key(user_id, PAYLOAD_KEY, None)
 
 
 def _new_state(kind: str, place_id: int | None, *, pick_page: int = 0) -> dict:
@@ -744,7 +755,17 @@ async def _open(
         if isinstance(template_state, dict) and template_state.get("phase") == "pick":
             pick_page = _int_or_zero(template_state.get("page"))
 
-    state = _new_state(kind, place_id, pick_page=pick_page)
+    parked = _load_state(user_id, resume=True)
+    if (
+        parked
+        and parked.get(PAUSED_KEY)
+        and parked["kind"] == kind
+        and parked["place_id"] == place_id
+    ):
+        state = dict(parked)
+        state.pop(PAUSED_KEY, None)
+    else:
+        state = _new_state(kind, place_id, pick_page=pick_page)
     state["_user_id"] = user_id
     await query.answer()
     await _show(update, context, state, drop_input=True)

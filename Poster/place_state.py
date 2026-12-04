@@ -33,11 +33,12 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from database import SessionLocal
 from models import PlaceSession, utcnow
+from utils.section_pause import PAUSED_KEY, is_menu_parked
 
 logger = logging.getLogger(__name__)
 
 
-def load_place_session(telegram_user_id: int) -> dict | None:
+def load_place_session(telegram_user_id: int, *, resume: bool = False) -> dict | None:
     """Читает JSON-состояние сценария; битое значение считается отсутствующим."""
     session = SessionLocal()
     try:
@@ -52,7 +53,11 @@ def load_place_session(telegram_user_id: int) -> dict | None:
                 telegram_user_id,
             )
             return None
-        return parsed if isinstance(parsed, dict) else None
+        if not isinstance(parsed, dict):
+            return None
+        if parsed.pop(PAUSED_KEY, False) and not resume:
+            return None
+        return parsed
     except Exception as e:  # noqa: BLE001 — состояние не должно ломать бота
         logger.error("Не удалось прочитать состояние мест: %s", e)
         return None
@@ -104,7 +109,7 @@ def clear_place_session(telegram_user_id: int) -> None:
                 PlaceSession.telegram_user_id == telegram_user_id
             )
         )
-        if row is not None:
+        if row is not None and not is_menu_parked(row.payload):
             session.delete(row)
             session.commit()
     except Exception as e:  # noqa: BLE001 — навигация не должна падать

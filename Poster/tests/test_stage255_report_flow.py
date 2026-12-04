@@ -685,7 +685,7 @@ class ReportFlowTests(unittest.TestCase):
                 [(command.command, command.description) for command in commands],
                 [
                     ("new_anounce", "Создать анонс"),
-                    ("start", "Главное меню"),
+                    ("menu", "Главное меню"),
                     ("report", text("report.command.description")),
                 ],
             )

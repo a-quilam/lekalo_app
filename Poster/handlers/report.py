@@ -78,6 +78,7 @@ STAGE_START = "start"
 STAGE_TEXT = "text"
 STAGE_CONFIRM = "confirm"
 STAGE_DONE = "done"
+STAGE_PAUSED = "paused"
 ACTIVE_STAGES = frozenset({STAGE_START, STAGE_TEXT, STAGE_CONFIRM, STAGE_DONE})
 
 # Технические коды разделов, которые попадают в снимок контекста, и их
@@ -463,8 +464,27 @@ def leave_private_form(update: Update) -> None:
     """Явный переход не оставляет скрытую форму, перехватывающую текст."""
     if _is_private(update):
         user_id, chat_id = ctx.user(update).id, ctx.chat(update).id
-        if _load_form(user_id, chat_id) is not None:
+        form = _load_form(user_id, chat_id)
+        if form is not None and _stage(form) != STAGE_PAUSED:
             _save_form(user_id, chat_id, None)
+
+
+def pause_private_form(payload: dict, chat_id: int) -> None:
+    """Atomically suspend this chat's report alongside the fresh screen."""
+    forms = payload.get(REPORT_PAYLOAD_KEY)
+    if not isinstance(forms, dict):
+        return
+    key = str(chat_id)
+    form = forms.get(key)
+    if not isinstance(form, dict):
+        return
+    if form.get("text") and _stage(form) != STAGE_DONE:
+        form["stage"] = STAGE_PAUSED
+        form["context"] = {"section": "main"}
+    else:
+        forms.pop(key)
+        if not forms:
+            payload.pop(REPORT_PAYLOAD_KEY)
 
 
 # —— команда `/report` —————————————————————————————————————————————————
@@ -489,6 +509,14 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = ctx.chat(update).id
     form = _load_form(user_id, chat_id)
     stage = _stage(form)
+    if form is not None and stage == STAGE_PAUSED:
+        form["stage"] = STAGE_CONFIRM
+        _save_form(user_id, chat_id, form)
+        await _show_step(
+            update, context, form, tr("report.screen.confirm"), _confirm_keyboard()
+        )
+        await screen.drop_user_input(update, context)
+        return
     if form is None or stage not in ACTIVE_STAGES or stage == STAGE_DONE:
         # Первый вход: фиксируем экран-источник и режим ввода. Повторный
         # `/report` эту запись НЕ перезаписывает — иначе отмена вернула бы

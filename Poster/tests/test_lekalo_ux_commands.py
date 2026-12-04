@@ -10,8 +10,10 @@ from telegram.ext import Application
 from telegram.request import BaseRequest, RequestData
 
 from bot import post_init_set_my_commands
+from handlers.main_menu import main_menu_keyboard
 from tests import ui_texts_expect as cat
 from tests.integration_harness import Harness, scenario_test
+from utils import screen
 
 
 class UserCommandNavigationTests(unittest.TestCase):
@@ -186,10 +188,47 @@ class CommandRequestContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([name for name, _ in request.calls], ["setMyCommands"] * 2)
         expected = [
             {"command": "new_anounce", "description": "Создать анонс"},
-            {"command": "start", "description": "Главное меню"},
+            {"command": "menu", "description": "Главное меню"},
             {"command": "report", "description": "Сообщить о проблеме"},
         ]
         for (_, data), language in zip(request.calls, (None, "ru"), strict=True):
             self.assertEqual(json.loads(data["scope"]), {"type": "all_private_chats"})
             self.assertEqual(json.loads(data["commands"]), expected)
             self.assertEqual(data.get("language_code"), language)
+
+
+class MenuScreenRequestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_send_delete_and_markup_removal_on_ptb_wire(self) -> None:
+        class MenuRequest(RecordingCommandRequest):
+            async def do_request(self, *args: Any, **kwargs: Any) -> tuple[int, bytes]:
+                await super().do_request(*args, **kwargs)
+                name, _ = self.calls[-1]
+                if name == "sendMessage":
+                    return (
+                        200,
+                        b'{"ok":true,"result":{"message_id":17,"date":1,"chat":{"id":7,"type":"private"},"text":"Menu"}}',
+                    )
+                if name == "deleteMessage":
+                    return (
+                        400,
+                        b'{"ok":false,"error_code":400,"description":"Bad Request: message cannot be deleted"}',
+                    )
+                return 200, b'{"ok":true,"result":true}'
+
+        request = MenuRequest()
+        bot = Bot("123456:synthetic_test_token", request=request)
+        fresh = await screen.send_screen(bot, 7, "Menu", main_menu_keyboard())
+        self.assertEqual(fresh.message_id, 17)
+        self.assertTrue(await screen.retire_screen(bot, 7, 11))
+        self.assertEqual(
+            [name for name, _ in request.calls],
+            ["sendMessage", "deleteMessage", "editMessageReplyMarkup"],
+        )
+        self.assertEqual(
+            json.loads(request.calls[0][1]["reply_markup"]),
+            main_menu_keyboard().to_dict(),
+        )
+        for _, fields in request.calls[1:]:
+            self.assertEqual(int(fields["chat_id"]), 7)
+            self.assertEqual(int(fields["message_id"]), 11)
+        self.assertNotIn("reply_markup", request.calls[-1][1])

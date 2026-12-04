@@ -414,7 +414,7 @@ class RichTempPersistenceTests(unittest.TestCase):
         return out
 
     def test_remember_stores_id_in_database(self) -> None:
-        screen.remember_rich_temp(1, self.user_data, 501)
+        screen.remember_rich_temp(1, self.user_data, 501, chat_id=777)
 
         self.assertEqual(self.user_data[screen.RICH_TEMP_KEY], 501)
         self.assertEqual(screen.load_rich_temp(1), 501)
@@ -423,14 +423,14 @@ class RichTempPersistenceTests(unittest.TestCase):
         """Отметка Rich Message не перезаписывает ref свободного экрана."""
         screen.remember_screen(self.user_data, 777, 42)
         screen.save_state(1, self.user_data, 777, None)
-        screen.remember_rich_temp(1, self.user_data, 501)
+        screen.remember_rich_temp(1, self.user_data, 501, chat_id=777)
 
         ref, _payload = screen.load_state(1)
         self.assertEqual(ref, {"chat_id": 777, "message_id": 42})
 
     def test_drop_after_restart_deletes_message_from_database(self) -> None:
         """После рестарта user_data пуст — id находится в БД и удаляется."""
-        screen.remember_rich_temp(1, self.user_data, 501)
+        screen.remember_rich_temp(1, self.user_data, 501, chat_id=777)
 
         fresh_data: dict = {}  # «новый процесс»: user_data потерян
         asyncio.run(screen.drop_rich_temp(self.bot, 777, fresh_data, user_id=1))
@@ -441,7 +441,7 @@ class RichTempPersistenceTests(unittest.TestCase):
 
     def test_screen_render_after_restart_removes_stale_help(self) -> None:
         """Первый же экран после рестарта вытесняет справку (§53)."""
-        screen.remember_rich_temp(1, self.user_data, 501)
+        screen.remember_rich_temp(1, self.user_data, 501, chat_id=777)
         context: Any = SimpleNamespace(bot=self.bot)
 
         asyncio.run(screen.render_screen(context, {}, 777, "Здравствуйте!", user_id=1))
@@ -454,7 +454,7 @@ class RichTempPersistenceTests(unittest.TestCase):
         self.assertEqual(self._deleted(), [])
 
     def test_repeat_drop_does_not_delete_twice(self) -> None:
-        screen.remember_rich_temp(1, self.user_data, 501)
+        screen.remember_rich_temp(1, self.user_data, 501, chat_id=777)
 
         asyncio.run(screen.drop_rich_temp(self.bot, 777, self.user_data, user_id=1))
         asyncio.run(screen.drop_rich_temp(self.bot, 777, self.user_data, user_id=1))

@@ -17,9 +17,10 @@ best-effort — только после надёжного сохранения 
 содержать ссылки, превью не должно раздувать интерфейсное сообщение.
 """
 
+import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, cast
 
 from telegram import (
     LinkPreviewOptions,
@@ -27,12 +28,20 @@ from telegram import (
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from database import SessionLocal
-from models import UserState, utcnow
+from models import (
+    AdminSession,
+    BrickSession,
+    PlaceSession,
+    TemplateSession,
+    UserState,
+    utcnow,
+)
 from utils import tg_context as ctx
+from utils.section_pause import PAUSED_KEY
 from utils.ui_texts import tr
 
 logger = logging.getLogger(__name__)
@@ -62,6 +71,9 @@ RICH_TEMP_KEY = "help_rich_message_id"
 # базу (для этого понадобилась бы миграция), а `payload` — уже существующий
 # JSON-снимок интерфейсного состояния (рядом с `announcement_resume`).
 RICH_TEMP_PAYLOAD_KEY = "rich_temp"
+RICH_TEMP_CHAT_KEY = "rich_temp_chat"
+FRESH_MENU_KEY = "fresh_menu"
+PREVIEW_CHAT_KEY = "preview_messages_chat"
 
 # Признак «состояние БД про Rich Message известно» (только user_data, не
 # персистится): `drop_rich_temp` вызывается на КАЖДОМ экране, а лишний SELECT
@@ -76,6 +88,11 @@ RICH_TEMP_KNOWN_KEY = "rich_temp_db_known"
 def remember_screen(user_data: dict, chat_id: int, message_id: int) -> None:
     """Запоминает текущий экран в user_data."""
     user_data["screen"] = {"chat_id": chat_id, "message_id": message_id}
+
+
+def menu_lock(user_data: dict) -> asyncio.Lock:
+    """Serialize fresh menus with the asynchronous album finalizer."""
+    return user_data.setdefault("menu_lock", asyncio.Lock())
 
 
 def screen_ref(user_data: dict) -> dict | None:
@@ -114,7 +131,7 @@ async def render_screen(
     # уход с Rich-экрана: временное сообщение больше не нужно
     await drop_rich_temp(bot, chat_id, user_data, user_id)
     ref = screen_ref(user_data)
-    if ref:
+    if ref and ref["chat_id"] == chat_id:
         try:
             await bot.edit_message_text(
                 text=text,
@@ -130,15 +147,20 @@ async def render_screen(
                 logger.info("Экран уже актуален (message is not modified).")
                 return
             logger.info(f"Экран не отредактирован ({e}) — создаю новый.")
-    message = await bot.send_message(
+    message = await send_screen(bot, chat_id, text, reply_markup)
+    if message is not None:
+        remember_screen(user_data, chat_id, message.message_id)
+
+
+async def send_screen(bot, chat_id: int, text: str, reply_markup) -> Message:
+    """Send the same UI as render_screen, without touching any prior screen."""
+    return await bot.send_message(
         chat_id=chat_id,
         text=text,
         parse_mode="HTML",
         reply_markup=reply_markup,
         link_preview_options=SCREEN_LINK_PREVIEW,
     )
-    if message is not None:
-        remember_screen(user_data, chat_id, message.message_id)
 
 
 async def render_screen_from_update(
@@ -227,9 +249,11 @@ async def replace_preview(
     действий продолжают работать). Удаление best-effort: неудача очистки
     не ломает диалог.
     """
+    old_chat = user_data.pop(PREVIEW_CHAT_KEY, None)
     old = user_data.pop("preview_messages", None) or []
     track_preview(user_data, new_message_ids)
-    if old:
+    user_data[PREVIEW_CHAT_KEY] = chat_id
+    if old and old_chat in {None, chat_id}:
         await cleanup_messages(context.bot, chat_id, old)
 
 
@@ -253,6 +277,29 @@ async def cleanup_messages(bot, chat_id: int, message_ids: list[int]) -> None:
             logger.info(f"Не удалось удалить сообщение {message_id}: {e}")
 
 
+async def retire_screen(bot, chat_id: int, message_id: int) -> bool:
+    """Delete an identified UI message or disable its buttons. False: retry later."""
+    try:
+        if await bot.delete_message(chat_id, message_id) is not False:
+            return True
+    except BadRequest as exc:
+        if "not found" in str(exc).lower():
+            return True
+    except TelegramError:
+        pass
+    try:
+        return (
+            await bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=message_id, reply_markup=None
+            )
+            is not False
+        )
+    except BadRequest:
+        return True  # Telegram says this edit cannot be made.
+    except TelegramError:
+        return False
+
+
 async def drop_rich_temp(
     bot, chat_id: int, user_data: dict, user_id: int | None = None
 ) -> None:
@@ -270,20 +317,23 @@ async def drop_rich_temp(
     живой кнопкой рядом с новым экраном — две конкурирующие клавиатуры
     (§53, дефект приёмки E).
     """
-    message_id = user_data.pop(RICH_TEMP_KEY, None)
     if user_id is not None and not user_data.get(RICH_TEMP_KNOWN_KEY):
-        # В user_data отметки нет: либо справки не было, либо был рестарт.
-        # Ровно одно чтение на «холодный» старт; повторно не читаем.
-        stored = load_rich_temp(user_id)
+        payload = load_payload(user_id) or {}
         user_data[RICH_TEMP_KNOWN_KEY] = True
-        if message_id is None:
-            message_id = stored
+        user_data[RICH_TEMP_CHAT_KEY] = payload.get(RICH_TEMP_CHAT_KEY)
+        if RICH_TEMP_KEY not in user_data:
+            user_data[RICH_TEMP_KEY] = payload.get(RICH_TEMP_PAYLOAD_KEY)
+    rich_chat = user_data.get(RICH_TEMP_CHAT_KEY)
+    if rich_chat is not None and rich_chat != chat_id:
+        return
+    message_id = user_data.pop(RICH_TEMP_KEY, None)
+    user_data.pop(RICH_TEMP_CHAT_KEY, None)
     if user_id is not None and message_id is not None:
         # Отметка снимается всегда: повторно удалять то же сообщение не нужно,
         # а «мусорный» id остался бы в payload навсегда.
         _forget_rich_temp(user_id)
-    if message_id is None:
-        return
+    if message_id is None or rich_chat != chat_id:
+        return  # Legacy IDs had no chat component; do not guess.
     await cleanup_messages(bot, chat_id, [int(message_id)])
 
 
@@ -328,8 +378,9 @@ async def cleanup_preview(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_data: dict
 ) -> None:
     """Удаляет сообщения текущего превью (медиа-предпросмотр)."""
+    old_chat = user_data.pop(PREVIEW_CHAT_KEY, None)
     previews = user_data.pop("preview_messages", None) or []
-    if previews:
+    if previews and old_chat in {None, chat_id}:
         await cleanup_messages(context.bot, chat_id, previews)
 
 
@@ -471,6 +522,8 @@ def save_state(
     user_data: dict,
     chat_id: int,
     payload: dict | None,
+    *,
+    pause_sections: bool = False,
 ) -> bool:
     """
     Сохраняет снимок состояния: ref экрана + WIP-payload.
@@ -495,6 +548,15 @@ def save_state(
         row.screen_message_id = ref["message_id"] if ref else None
         row.payload = _dumps(payload)
         row.updated_at = utcnow()
+        if pause_sections:
+            for model in (PlaceSession, AdminSession, BrickSession, TemplateSession):
+                section = cast(
+                    AdminSession | BrickSession | PlaceSession | TemplateSession | None,
+                    session.get(model, user_id),
+                )
+                if section is not None and (draft := _loads(section.payload)):
+                    draft[PAUSED_KEY] = True
+                    section.payload = json.dumps(draft, ensure_ascii=False)
         session.commit()
         return True
     except Exception as e:
@@ -505,7 +567,9 @@ def save_state(
         session.close()
 
 
-def load_state(user_id: int) -> tuple[dict | None, dict | None]:
+def load_state(
+    user_id: int, *, strict: bool = False
+) -> tuple[dict | None, dict | None]:
     """
     Читает (screen_ref, payload) из user_states.
 
@@ -524,6 +588,8 @@ def load_state(user_id: int) -> tuple[dict | None, dict | None]:
         )
         return ref, _loads(row.payload)
     except Exception as e:
+        if strict:
+            raise
         logger.error(f"Не удалось прочитать состояние пользователя {user_id}: {e}")
         return None, None
     finally:
@@ -628,7 +694,9 @@ def save_payload_key(user_id: int, key: str, value: object) -> bool:
     return _save_payload_only(user_id, payload or None)
 
 
-def remember_rich_temp(user_id: int, user_data: dict, message_id: int) -> None:
+def remember_rich_temp(
+    user_id: int, user_data: dict, message_id: int, *, chat_id: int | None = None
+) -> None:
     """
     Запоминает id временного Rich Message (справки) в user_data И в БД (§53).
 
@@ -640,12 +708,15 @@ def remember_rich_temp(user_id: int, user_data: dict, message_id: int) -> None:
     не меняются. Сбой БД не ломает справку: id остаётся хотя бы в user_data.
     """
     user_data[RICH_TEMP_KEY] = int(message_id)
+    user_data[RICH_TEMP_CHAT_KEY] = chat_id
     # Состояние БД известно: следующий drop не должен читать её впустую.
     user_data[RICH_TEMP_KNOWN_KEY] = True
     payload = load_payload(user_id) or {}
-    if payload.get(RICH_TEMP_PAYLOAD_KEY) == int(message_id):
-        return
     payload[RICH_TEMP_PAYLOAD_KEY] = int(message_id)
+    if chat_id is not None:
+        payload[RICH_TEMP_CHAT_KEY] = chat_id
+    else:
+        payload.pop(RICH_TEMP_CHAT_KEY, None)
     _save_payload_only(user_id, payload)
 
 
@@ -670,6 +741,7 @@ def _forget_rich_temp(user_id: int) -> None:
     if not payload or RICH_TEMP_PAYLOAD_KEY not in payload:
         return
     payload.pop(RICH_TEMP_PAYLOAD_KEY, None)
+    payload.pop(RICH_TEMP_CHAT_KEY, None)
     _save_payload_only(user_id, payload or None)
 
 
@@ -694,6 +766,8 @@ async def reanchor_screen(update: Any, context: ContextTypes.DEFAULT_TYPE) -> bo
         # после рестарта процесса ref известен только БД — восстанавливаем
         ref = hydrate_screen_ref(user_data, ctx.user(update).id)
     if ref is None:
+        return False
+    if ref["chat_id"] != ctx.chat(update).id:
         return False
     if getattr(update, "callback_query", None) is not None:
         return False  # кнопки нажаты на самом экране — он и так рядом

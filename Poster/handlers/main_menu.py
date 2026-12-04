@@ -3,7 +3,7 @@
 Главное меню и навигация (Stage 11, Poster 2.0 — S2).
 
 Главное меню — это ЭКРАН (постоянное сообщение управления, см. utils.screen):
-/start и кнопки навигации перерисовывают его, а не создают новые сообщения.
+/start и внутренняя навигация переиспользуют экран. /menu отправляет новый.
 Poster 2.4.1 T3: меню — три строки и четыре кнопки, единый вход в анонс:
 
 - «📝 Создать анонс» — выбор зарегистрированной площадки; тап по названию
@@ -24,7 +24,9 @@ Poster 2.4.1 T3: меню — три строки и четыре кнопки, 
 import logging
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.error import TelegramError
 from telegram.ext import (
+    ApplicationHandlerStop,
     BaseHandler,
     CallbackQueryHandler,
     CommandHandler,
@@ -36,6 +38,7 @@ from telegram.ext import (
 
 from about_rich import build_about_rich_message
 from admin_state import clear_admin_session, has_admin_session, load_admin_session
+from announcement_instances import list_chat_active_instances
 from brick_state import clear_brick_session, has_brick_draft, load_brick_session
 from database import SessionLocal
 from help_rich import build_help_rich_message
@@ -228,6 +231,175 @@ async def render_main_menu(
     )
     # ref экрана закрепляется в БД; payload не трогаем
     screen.save_screen_ref(user_id, user_data, chat_id)
+
+
+MENU_CLEANUP_LIMIT = 12
+# Posted announcements and independent admin notifications validate their own IDs.
+INDEPENDENT_CALLBACK_PREFIXES = (
+    "anp_",
+    "anf_",
+    "anq_",
+    "adm_transfer_accept:",
+    "adm_transfer_decline:",
+    "rp_view:",
+)
+
+
+def _menu_marker(payload: dict | None, chat_id: int) -> dict:
+    marker = (payload or {}).get(screen.FRESH_MENU_KEY)
+    return marker if isinstance(marker, dict) and marker.get("chat") == chat_id else {}
+
+
+async def guard_retired_screens(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Stop obsolete UI callbacks even if Telegram kept the old keyboard."""
+    query = ctx.query(update)
+    chat = update.effective_chat
+    if chat is None or chat.type != "private" or query.message is None:
+        return
+    data = ctx.data(context)
+    if screen.FRESH_MENU_KEY not in data:
+        data[screen.FRESH_MENU_KEY] = _menu_marker(
+            screen.load_payload(query.from_user.id), chat.id
+        )
+    marker = data[screen.FRESH_MENU_KEY]
+    if marker.get("chat") != chat.id or query.message.message_id >= marker["screen"]:
+        return
+    raw = query.data or ""
+    if raw.startswith(INDEPENDENT_CALLBACK_PREFIXES):
+        # Announcement controls must also stay closed during crash recovery.
+        if not (marker.get("closing") and raw.startswith(("anp_", "anf_", "anq_"))):
+            return
+    try:
+        await query.answer(tr("errors.stale.menu"), show_alert=True)
+    except TelegramError:
+        pass
+    raise ApplicationHandlerStop
+
+
+async def _finish_menu_cleanup(bot, user_id: int, chat_id: int, marker: dict) -> None:
+    pending = marker.get("retire", [])
+    retry = []
+    for message_id in pending:
+        if not await screen.retire_screen(bot, chat_id, message_id):
+            retry.append(message_id)
+    if pending != retry:
+        marker["retire"] = retry
+        screen.save_payload_key(user_id, screen.FRESH_MENU_KEY, marker)
+
+
+async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Replace the service screen only after Telegram and SQLite confirm it."""
+    from handlers.announcement_wizard import RESUME_PAYLOAD_KEY
+    from handlers.catalogs import pause_catalog
+    from handlers.report import pause_private_form
+
+    chat_id, user_id = ctx.chat(update).id, ctx.user(update).id
+    command_id = ctx.message(update).message_id
+    data = ctx.data(context)
+    async with screen.menu_lock(data):
+        saved, payload = screen.load_state(user_id, strict=True)
+        payload = payload or {}
+        previous = _menu_marker(payload, chat_id)
+        # An album close may have completed while we were waiting for this lock.
+        # Always read the current refs under the lock.
+        # Message IDs are monotonic in this chat; update IDs may be reseeded.
+        if command_id <= previous.get("command", 0):
+            data[screen.FRESH_MENU_KEY] = previous
+            if previous.get("closing"):
+                await _close_menu_context(update, context, previous)
+            await _finish_menu_cleanup(context.bot, user_id, chat_id, previous)
+            await screen.drop_user_input(update, context)
+            return
+        with SessionLocal() as session:
+            instances = list_chat_active_instances(
+                session, telegram_user_id=user_id, chat_id=chat_id
+            )
+        try:
+            fresh = await screen.send_screen(
+                context.bot, chat_id, main_menu_text(), main_menu_keyboard()
+            )
+        except TelegramError as exc:
+            logger.info("Новое меню не отправлено: %s", type(exc).__name__)
+            return
+
+        # Only known service IDs: not a range, not a match by text, and never
+        # unconfirmed input, publication content or its delivery progress.
+        retired = list(previous.get("retire", []))
+        for ref in (saved, screen.screen_ref(data)):
+            if ref and ref["chat_id"] == chat_id:
+                retired.append(ref["message_id"])
+        rich_here = payload.get(screen.RICH_TEMP_CHAT_KEY) == chat_id
+        # Legacy Rich Help stored an ID without a chat. Never guess its chat.
+        forget_rich = rich_here or payload.get(screen.RICH_TEMP_CHAT_KEY) is None
+        if forget_rich:
+            rich_id = payload.pop(screen.RICH_TEMP_PAYLOAD_KEY, None)
+            payload.pop(screen.RICH_TEMP_CHAT_KEY, None)
+            if rich_here:
+                retired.append(rich_id)
+        tracked_preview = data.get(screen.PREVIEW_CHAT_KEY) == chat_id
+        if tracked_preview:
+            retired.extend(data.get("preview_messages", ()))
+        marker = {
+            "chat": chat_id,
+            "command": command_id,
+            "screen": fresh.message_id,
+            "closing": True,
+            "instances": list(
+                dict.fromkeys(
+                    [*previous.get("instances", []), *(item.id for item in instances)]
+                )
+            ),
+            "retire": list(
+                dict.fromkeys(
+                    mid
+                    for mid in retired
+                    if isinstance(mid, int) and mid > 0 and mid != fresh.message_id
+                )
+            )[-MENU_CLEANUP_LIMIT:],
+        }
+        pause_catalog(payload)
+        pause_private_form(payload, chat_id)
+        payload.pop(RESUME_PAYLOAD_KEY, None)
+        payload[screen.FRESH_MENU_KEY] = marker
+        target: dict = {}
+        screen.remember_screen(target, chat_id, fresh.message_id)
+        if not screen.save_state(
+            user_id, target, chat_id, payload, pause_sections=True
+        ):
+            await screen.retire_screen(context.bot, chat_id, fresh.message_id)
+            return
+
+        data.update(target)
+        data[screen.FRESH_MENU_KEY] = marker
+        if forget_rich:
+            data.pop(screen.RICH_TEMP_KEY, None)
+            data.pop(screen.RICH_TEMP_CHAT_KEY, None)
+            data[screen.RICH_TEMP_KNOWN_KEY] = True
+        if tracked_preview:
+            data.pop("preview_messages", None)
+            data.pop(screen.PREVIEW_CHAT_KEY, None)
+        await _close_menu_context(update, context, marker)
+        await _finish_menu_cleanup(context.bot, user_id, chat_id, marker)
+        await screen.drop_user_input(update, context)
+
+
+async def _close_menu_context(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, marker: dict
+) -> None:
+    from handlers.announcement_wizard import leave_announcement
+
+    data, user_id, chat_id = ctx.data(context), ctx.user(update).id, ctx.chat(update).id
+    data.pop(HELP_RETURN_KEY, None)
+    retry = await leave_announcement(
+        update, context, suspended_instances=marker.get("instances", [])
+    )
+    await screen.hide_contact_keyboard(context.bot, data, user_id, chat_id)
+    marker["instances"] = retry
+    if not retry:
+        marker.pop("closing", None)
+    screen.save_payload_key(user_id, screen.FRESH_MENU_KEY, marker)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -479,9 +651,11 @@ async def _render_help_screen(
     # `user_states` (§53): после рестарта службы Rich Message иначе нечем
     # удалить, и он остался бы живой кнопкой рядом с новым экраном.
     if isinstance(message, Message):
-        screen.remember_rich_temp(user_id, user_data, message.message_id)
+        screen.remember_rich_temp(
+            user_id, user_data, message.message_id, chat_id=chat_id
+        )
     else:
-        screen.remember_rich_temp(user_id, user_data, int(message))
+        screen.remember_rich_temp(user_id, user_data, int(message), chat_id=chat_id)
     return True
 
 
@@ -583,9 +757,11 @@ async def render_about(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     if isinstance(message, Message):
-        screen.remember_rich_temp(user_id, user_data, message.message_id)
+        screen.remember_rich_temp(
+            user_id, user_data, message.message_id, chat_id=chat_id
+        )
     else:
-        screen.remember_rich_temp(user_id, user_data, int(message))
+        screen.remember_rich_temp(user_id, user_data, int(message), chat_id=chat_id)
 
 
 async def about_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

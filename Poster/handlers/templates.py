@@ -2081,7 +2081,7 @@ async def open_templates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     clear_admin_session(telegram_user_id)
     clear_brick_session(telegram_user_id)
 
-    state = load_template_session(telegram_user_id)
+    state = load_template_session(telegram_user_id, resume=True)
     if not _valid_state(state) or state.get("phase") == PHASE_PICK:
         state = _new_hub(
             _page_value(state.get("page") if isinstance(state, dict) else 0)
