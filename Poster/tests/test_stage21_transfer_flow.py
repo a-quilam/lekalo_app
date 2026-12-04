@@ -881,7 +881,11 @@ class SafetyAndAuditFlowTests(unittest.TestCase):
             user_id=INITIATOR_TG,
             chat_id=INITIATOR_TG,
         )
-        await open_place_admins(h)
+        await h.callback(
+            screen_callback(h, "adm_place_admins:"),
+            user_id=INITIATOR_TG,
+            chat_id=INITIATOR_TG,
+        )
         await h.callback(
             f"adm_transfer:{place_id}", user_id=INITIATOR_TG, chat_id=INITIATOR_TG
         )
