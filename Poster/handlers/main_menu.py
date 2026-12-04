@@ -52,6 +52,7 @@ from template_state import (
 )
 from utils import screen
 from utils import tg_context as ctx
+from utils.deep_links import PICK_PLACE_PAYLOAD, PICK_TEMPLATE_PAYLOAD
 from utils.ui_texts import tr
 
 logger = logging.getLogger(__name__)
@@ -422,6 +423,32 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     from handlers.report import leave_private_form
 
     args = getattr(context, "args", None) or []
+    if len(args) == 1 and args[0] in {PICK_PLACE_PAYLOAD, PICK_TEMPLATE_PAYLOAD}:
+        if ctx.chat(update).type != "private":
+            return ConversationHandler.END
+
+        from handlers.places import open_pick_add_link
+        from handlers.templates import open_template_picker
+
+        leave_private_form(update)
+        user_id, chat_id = ctx.user(update).id, ctx.chat(update).id
+        clear_catalog_session(user_id)
+        await leave_announcement(update, context)
+        user_data = ctx.data(context)
+        previous = screen.screen_ref(user_data) or screen.hydrate_screen_ref(
+            user_data, user_id
+        )
+        if args[0] == PICK_PLACE_PAYLOAD:
+            await open_pick_add_link(update, context)
+        else:
+            await open_template_picker(update, context, from_link=True)
+        if (
+            previous
+            and previous["chat_id"] == chat_id
+            and previous != screen.screen_ref(user_data)
+        ):
+            await screen.retire_screen(context.bot, chat_id, previous["message_id"])
+        return ConversationHandler.END
     if len(args) == 1 and args[0].startswith("tf_"):
         leave_private_form(update)
         clear_catalog_session(ctx.user(update).id)

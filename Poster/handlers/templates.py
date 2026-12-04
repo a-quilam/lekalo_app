@@ -2090,7 +2090,7 @@ async def open_templates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def open_template_picker(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, from_link: bool = False
 ) -> None:
     """
     «📝 Создать по личному шаблону»: список личных шаблонов первым экраном.
@@ -2106,8 +2106,17 @@ async def open_template_picker(
     query = getattr(update, "callback_query", None)
     if query is not None:
         await query.answer()
-    await screen.reanchor_screen(update, context)
     telegram_user_id = ctx.user(update).id
+    if from_link:
+        current = load_template_session(telegram_user_id)
+        # ТЗ §4.4 п.4–5: повторная или пересланная ссылка не перезапускает
+        # сценарий и не стирает активную сессию шаблонов (любая фаза), как
+        # open_pick_add_link защищает мастер создания площадки.
+        if current:
+            await screen.drop_user_input(update, context)
+            return
+    else:
+        await screen.reanchor_screen(update, context)
     place_state = load_place_session(telegram_user_id)
     # Poster 2.5 §15–16: запоминаем фактический экран пикера площадок — и
     # список с его страницей, и результаты поиска (запрос + страница), —

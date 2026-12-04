@@ -20,6 +20,10 @@ from telegram.ext import ContextTypes
 
 logger = logging.getLogger(__name__)
 
+# Short action payloads are disjoint from invite tokens and transfer links.
+PICK_TEMPLATE_PAYLOAD = "pick_template"
+PICK_PLACE_PAYLOAD = "pl_pick_add"
+
 
 async def bot_username(context: ContextTypes.DEFAULT_TYPE) -> str | None:
     """Username бота для ссылок; None — если Telegram его не сообщил."""

@@ -117,7 +117,6 @@ SEARCH_PLACE = "🔎 Найти место"
 ADD_PLACE = "➕ Добавить место"
 ALL_PLACES = "📚 Все места"
 PICK_SEARCH = "🔎 Найти площадку"
-PICK_ADD = "➕ Новая площадка"
 BACK = "◀️ Назад"
 MENU_TEXT = tr("menu.main")
 PHOTOS_TITLE = tr("wizard.photos.title")
@@ -556,20 +555,18 @@ class PlacesKeyboardTests(unittest.TestCase):
         self.assertIn(MENU_TEXT, h.screen_text())
 
     @scenario_test
-    async def test_picker_has_search_and_add_in_one_row(self, h: Harness) -> None:
+    async def test_picker_has_back_and_search_in_one_row(self, h: Harness) -> None:
         await h.text("/start")
         await h.callback("pick_place")
 
         self.assertEqual(
             _row_with(h, "pl_pick_search"),
-            [(PICK_SEARCH, "pl_pick_search"), (PICK_ADD, "pl_pick_add")],
-            f"создание анонса: поиск и новая площадка не одной строкой: "
+            [(BACK, "main_menu"), (PICK_SEARCH, "pl_pick_search")],
+            f"создание анонса: возврат и поиск не одной строкой: "
             f"{h.screen_buttons()}",
         )
-        self.assertTrue(
-            _row_with(h, "pick_template"), f"нет личного шаблона: {h.screen_buttons()}"
-        )
-        self.assertEqual(_row_with(h, "main_menu"), [(BACK, "main_menu")])
+        self.assertFalse(_row_with(h, "pick_template"))
+        self.assertFalse(_row_with(h, "pl_pick_add"))
 
         await h.callback("pl_pick_search")
         cat.assert_shows(self, h.screen_text(), "places.pick_search_input")
@@ -595,7 +592,7 @@ class PlacesKeyboardTests(unittest.TestCase):
 
         self.assertEqual(
             _row_with(h, "pl_pick_search"),
-            [(PICK_SEARCH, "pl_pick_search"), (PICK_ADD, "pl_pick_add")],
+            [(BACK, "main_menu"), (PICK_SEARCH, "pl_pick_search")],
             f"список площадок: действия не одной строкой: {h.screen_buttons()}",
         )
         # Тап по площадке по-прежнему сразу начинает анонс именно с неё

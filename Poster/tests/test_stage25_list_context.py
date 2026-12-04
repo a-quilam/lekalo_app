@@ -376,7 +376,8 @@ class PlacePickerLayoutTests(unittest.TestCase):
     async def test_empty_picker_layout(self, h: Harness) -> None:
         await h.text("/start")
         await h.callback("pick_place")
-        self._assert_layout(h, last_callback="main_menu")
+        self.assertEqual(_rows(h)[-1][-1], (SEARCH_LABEL, "pl_pick_search"))
+        self.assertEqual(_rows(h)[-1][0][1], "main_menu")
         cat.assert_shows(self, h.screen_text(), "places.pick.empty")
 
     @scenario_test
@@ -384,7 +385,8 @@ class PlacePickerLayoutTests(unittest.TestCase):
         _seed_places(h, 7)
         await h.text("/start")
         await h.callback("pick_place")
-        self._assert_layout(h, last_callback="main_menu")
+        self.assertEqual(_rows(h)[-1][-1], (SEARCH_LABEL, "pl_pick_search"))
+        self.assertEqual(_rows(h)[-1][0][1], "main_menu")
         self.assertIn(("1/2", "noop:1:2"), h.screen_buttons())
 
     @scenario_test

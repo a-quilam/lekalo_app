@@ -256,21 +256,22 @@ class PlacePickerEntryTests(unittest.TestCase):
         self.assertIn(f"pl_pick:{place_id}", _callbacks(h, "pl_pick:"))
 
     @scenario_test
-    async def test_place_picker_has_template_and_back_buttons(self, h):
+    async def test_place_picker_has_template_link_and_back_button(self, h):
         _seed_place(h)
         await h.text("/start")
         await h.callback("pick_place")
 
         buttons = _flat(h)
-        self.assertIn((TEMPLATE_PICK_LABEL, "pick_template"), buttons)
+        self.assertIn(TEMPLATE_PICK_LABEL, h.screen_text())
+        self.assertNotIn("pick_template", _callbacks(h))
         self.assertIn((BACK_LABEL, "main_menu"), buttons)
         # «🏠 В меню» на экране больше нет.
         self.assertNotIn("main_menu", [label for label, _d in buttons if False])
         labels = [label for label, _data in buttons]
         self.assertNotIn("🏠 В меню", labels)
-        # Поиск и добавление остаются на месте.
+        # Поиск остаётся кнопкой, добавление открывается по ссылке.
         self.assertIn("pl_pick_search", _callbacks(h))
-        self.assertIn(NEW_PLACE_CALLBACK, _callbacks(h))
+        self.assertNotIn(NEW_PLACE_CALLBACK, _callbacks(h))
 
     @scenario_test
     async def test_back_from_place_picker_returns_to_main_menu(self, h):
@@ -405,13 +406,11 @@ class PlacePickerBehaviourTests(unittest.TestCase):
         await h.callback("pick_place")
 
         buttons = _flat(h)
-        self.assertIn(
-            ("➕ Новая площадка", NEW_PLACE_CALLBACK),
-            buttons,
-            f"нет «Новая площадка»: {buttons}",
-        )
+        self.assertIn("➕ Новая площадка", h.screen_text())
+        self.assertNotIn(NEW_PLACE_CALLBACK, _callbacks(h))
         self.assertIn((BACK_LABEL, "main_menu"), buttons)
-        self.assertIn((TEMPLATE_PICK_LABEL, "pick_template"), buttons)
+        self.assertIn(TEMPLATE_PICK_LABEL, h.screen_text())
+        self.assertNotIn("pick_template", _callbacks(h))
         self.assertNotIn("🏠 В меню", [label for label, _data in buttons])
 
 

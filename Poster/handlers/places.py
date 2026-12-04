@@ -61,6 +61,7 @@ from template_state import clear_template_session
 from user_store import get_or_create_user
 from utils import pagination, screen
 from utils import tg_context as ctx
+from utils.deep_links import PICK_PLACE_PAYLOAD, PICK_TEMPLATE_PAYLOAD, deep_link
 from utils.place_labels import place_title
 from utils.ui_texts import tr, tr_safe
 from utils.validators import normalize_url
@@ -1106,6 +1107,18 @@ async def _render_phase(
     finally:
         session.close()
 
+    if state.get("phase") == "pick":
+        links = []
+        for key, payload in (
+            ("buttons.main.create_template", PICK_TEMPLATE_PAYLOAD),
+            ("buttons.places.novaya_ploschadka", PICK_PLACE_PAYLOAD),
+        ):
+            url = await deep_link(context, payload)
+            if url:
+                links.append(f'<a href="{_h(url)}">{_h(tr(key))}</a>')
+        if links:
+            text = text.rstrip() + "\n\nДругие способы:\n" + "\n".join(links)
+
     return await _show(
         update,
         context,
@@ -1139,37 +1152,8 @@ def _pick_content(session: Session, state: dict) -> tuple[str, InlineKeyboardMar
         places, total = list_places(session, offset=offset, limit=PICK_PAGE_SIZE)
     state["pick_page"] = offset
 
-    if total == 0:
-        text = f"{tr('places.pick.title')}\n\n{tr('places.pick.empty')}"
-        keyboard = InlineKeyboardMarkup(
-            [
-                # Poster 2.5 §16: поиск и создание — ОДНОЙ строкой под списком.
-                [
-                    InlineKeyboardButton(
-                        tr("buttons.places.nayti_ploschadku"),
-                        callback_data="pl_pick_search",
-                    ),
-                    InlineKeyboardButton(
-                        tr("buttons.places.novaya_ploschadka"),
-                        callback_data="pl_pick_add",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton(
-                        tr("buttons.main.create_template"),
-                        callback_data="pick_template",
-                    )
-                ],
-                [
-                    InlineKeyboardButton(
-                        tr("buttons.nav.back"), callback_data="main_menu"
-                    )
-                ],
-            ]
-        )
-        return text, keyboard
-
-    text = f"{tr('places.pick.title')}\n\n{tr('places.pick.intro')}\n\n"
+    intro = tr("places.pick.intro" if total else "places.pick.empty")
+    text = f"{tr('places.pick.title')}\n\n{intro}\n\n"
     for number, item in enumerate(places, start=offset + 1):
         text += f"{number}. {_h(_place_title(item.canonical_name, item.city))}\n"
 
@@ -1191,28 +1175,13 @@ def _pick_content(session: Session, state: dict) -> tuple[str, InlineKeyboardMar
     )
     if nav:
         rows.append(nav)
-    # Poster 2.5 §16: под списком `🔎 Найти площадку` | `➕ Новая площадка`
-    # одной строкой, затем личный шаблон и последняя строка «◀️ Назад».
     rows.append(
         [
+            InlineKeyboardButton(tr("buttons.nav.back"), callback_data="main_menu"),
             InlineKeyboardButton(
                 tr("buttons.places.nayti_ploschadku"), callback_data="pl_pick_search"
             ),
-            InlineKeyboardButton(
-                tr("buttons.places.novaya_ploschadka"), callback_data="pl_pick_add"
-            ),
         ]
-    )
-    # Poster 2.4.1 T3: единый вход в анонс — личный шаблон доступен отсюда же.
-    rows.append(
-        [
-            InlineKeyboardButton(
-                tr("buttons.main.create_template"), callback_data="pick_template"
-            )
-        ]
-    )
-    rows.append(
-        [InlineKeyboardButton(tr("buttons.nav.back"), callback_data="main_menu")]
     )
     return text, InlineKeyboardMarkup(rows)
 
@@ -1616,8 +1585,7 @@ async def open_place_picker(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     """
     «📝 Создать анонс»: список площадок первым экраном.
 
-    Поиск и добавление — отдельные кнопки, а не замена списка. Состояние
-    раздела сбрасывается: это вход в создание анонса, а не справочник.
+    Состояние раздела сбрасывается при новом входе из меню или по команде.
     """
     from handlers.announcement_wizard import leave_announcement
     from handlers.catalogs import clear_catalog_session
@@ -1780,6 +1748,26 @@ async def handle_pick_add(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer(tr("errors.stale.pick"), show_alert=True)
         return
     await query.answer()
+    await _open_pick_add(update, context, state)
+
+
+async def open_pick_add_link(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    user_id = ctx.user(update).id
+    state = load_place_session(user_id) or _new_pick()
+    if state.get("pick_mode"):
+        await screen.drop_user_input(update, context)
+        return
+    clear_admin_session(user_id)
+    clear_brick_session(user_id)
+    clear_template_session(user_id)
+    await _open_pick_add(update, context, state)
+
+
+async def _open_pick_add(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, state: dict
+) -> None:
     # Poster 2.5 §16: сохраняем контекст исходного действия (список/поиск и
     # страницу), чтобы возврат из мастера создания вёл в тот же экран пикера.
     # `pick_mode` остаётся: после создания площадки анонс запускается сам.

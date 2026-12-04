@@ -643,7 +643,7 @@ class ListContextAcceptance(unittest.TestCase):
 
 @_skip_if_unavailable
 class PickerLayoutAcceptance(unittest.TestCase):
-    """П. 11: сразу пикер с пагинацией, строки `поиск|новая`, шаблон, назад."""
+    """Пикер с пагинацией, текстовыми ссылками и строкой «Назад | Поиск»."""
 
     @scenario_test
     async def test_picker_layout(self, h: Harness) -> None:
@@ -665,30 +665,13 @@ class PickerLayoutAcceptance(unittest.TestCase):
         self.assertEqual(
             nav, [("1/2", "noop:1:2"), (NEXT, "pl_pickp:5")], f"пагинация пикера: {nav}"
         )
-        search_row: list[tuple[str, str | None]] = [
-            (SEARCH_LABEL, "pl_pick_search"),
-            (NEW_PLACE_LABEL, "pl_pick_add"),
-        ]
-        self.assertIn(search_row, rows, f"поиск и создание не одной строкой: {rows}")
-        self.assertEqual(rows.count(search_row), 1)
-        template_row: list[tuple[str, str | None]] = [(TEMPLATE_LABEL, "pick_template")]
-        self.assertEqual(rows.count(template_row), 1, "нет строки личного шаблона")
-        self.assertGreater(
-            rows.index(template_row),
-            rows.index(search_row),
-            "личный шаблон выше строки поиска",
-        )
         self.assertEqual(
-            rows[-1],
-            [(BACK_LABEL, "main_menu")],
-            f"последняя строка не возврат: {rows}",
+            rows[-1], [(BACK_LABEL, "main_menu"), (SEARCH_LABEL, "pl_pick_search")]
         )
-        self.assertEqual(
-            len(rows),
-            5 + 1 + 1 + 1 + 1,
-            f"лишние строки в пикере (5 мест + навигация + поиск/новая + "
-            f"шаблон + назад): {rows}",
-        )
+        self.assertEqual(len(rows), 7)
+        for label in (TEMPLATE_LABEL, NEW_PLACE_LABEL):
+            self.assertIn(label, text)
+            self.assertNotIn(label, _labels(h))
 
     @scenario_test
     async def test_picker_is_first_screen_and_has_back(self, h: Harness) -> None:

@@ -72,7 +72,6 @@ SEARCH_PLACE = "🔎 Найти место"
 ADD_PLACE = "➕ Добавить место"
 ALL_PLACES = "📚 Все места"
 PICK_SEARCH = "🔎 Найти площадку"
-PICK_ADD = "➕ Новая площадка"
 BACK = "◀️ Назад"
 
 
@@ -494,7 +493,7 @@ class PlacesKeyboardTests(unittest.TestCase):
 
     @scenario_test
     async def test_announcement_place_picker_keeps_one_row(self, h) -> None:
-        """Список площадок при создании анонса — те же действия одной строкой."""
+        """Список площадок при создании анонса объединяет возврат и поиск."""
         await h.text("/start")
         await h.callback("pick_place")
         row = _row_with(h, "pl_pick_search")
@@ -502,8 +501,8 @@ class PlacesKeyboardTests(unittest.TestCase):
         assert row is not None
         self.assertEqual(
             row,
-            [(PICK_SEARCH, "pl_pick_search"), (PICK_ADD, "pl_pick_add")],
-            "создание анонса: поиск и новая площадка — одна строка",
+            [(BACK, "main_menu"), (PICK_SEARCH, "pl_pick_search")],
+            "создание анонса: возврат и поиск — одна строка",
         )
         # Навигация не сломана.
         await h.callback("pl_pick_search")
