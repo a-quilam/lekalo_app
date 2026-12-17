@@ -319,6 +319,138 @@ class RichInPlaceEditTests(unittest.TestCase):
         )
 
 
+# --- B1 (ТЗ v3 §2): смена формата не выбрасывает автора на «Мои анонсы» -----
+
+
+class RichFormatSwitchNavigationTests(unittest.TestCase):
+    """
+    B1: PHOTO→RICH→PHOTO→RICH через правку описания сохраняет редактор.
+
+    Красная база: `_save_field_input_value` возвращал `_return_to_field_list`
+    со СТАРЫМ (уже архивным) instance.id → `_render_field_list` открывал
+    HOME («📂 Мои анонсы») вместо списка полей нового экземпляра.
+    """
+
+    LONG_VALUE = "а" * 1600  # > 1024 (порог с фото) → RICH
+    SHORT_VALUE = "Коротко"
+
+    @staticmethod
+    def _home_count(h) -> int:
+        marker = cat.text("buttons.main.announcements")
+        return sum(marker in t for t in h.screen_texts())
+
+    @staticmethod
+    def _field_buttons(h) -> list[tuple[str, str]]:
+        out = []
+        for _label, data in h.live_buttons():
+            if data and data.startswith(("anf_sel:", "anf_page:")):
+                out.append((data, data))
+        return out
+
+    @staticmethod
+    def _instances(h, draft_id: int):
+        from sqlalchemy import text as sql_text
+
+        with h.session_factory() as session:
+            return session.execute(
+                sql_text(
+                    "SELECT id, status, generation, delivery_format "
+                    "FROM announcement_instances WHERE draft_id = :d "
+                    "ORDER BY id"
+                ),
+                {"d": int(draft_id)},
+            ).all()
+
+    @scenario_test
+    async def test_format_switch_keeps_editor_and_no_home(self, h) -> None:
+        """§5.1.1: короткий PHOTO → длинное описание → RICH и обратно."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=self.SHORT_VALUE)
+        await h.photo("rich-photo")
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_progress.get("format"), "photo")
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "photo")
+        homes_before = self._home_count(h)
+
+        # «Текстовые поля» → «Описание» → длинное значение (→ RICH).
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        selected = [
+            data
+            for _l, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected, f"нет списка полей: {h.live_buttons()}")
+        await h.callback(selected[0])
+        await h.text(self.LONG_VALUE)
+
+        # B1: тот же редактор — список полей НОВОГО экземпляра, без HOME.
+        self.assertEqual(
+            self._home_count(h),
+            homes_before,
+            "лишний HOME («Мои анонсы») при смене формата",
+        )
+        rich = _only_active(h, draft.id)
+        self.assertEqual(rich.delivery_format, "rich")
+        self.assertGreater(rich.generation, instance.generation)
+        buttons = self._field_buttons(h)
+        self.assertTrue(buttons, "редактор не показан после перехода в RICH")
+        for data, _ in buttons:
+            self.assertEqual(
+                int(data.split(":")[1]),
+                rich.id,
+                f"кнопка {data} адресована не новому экземпляру",
+            )
+        rows = self._instances(h, draft.id)
+        archived = [r for r in rows if r[1] != "active"]
+        self.assertTrue(any(r[0] == instance.id for r in archived), "старый не архивен")
+
+        # Обратно: короткое описание → PHOTO.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, rich.id))
+        selected2 = [
+            data
+            for _l, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected2, f"нет списка полей после RICH: {h.live_buttons()}")
+        await h.callback(selected2[0])
+        await h.text(self.SHORT_VALUE)
+        self.assertEqual(
+            self._home_count(h),
+            homes_before,
+            "лишний HOME при обратном переходе в PHOTO",
+        )
+        photo = _only_active(h, draft.id)
+        self.assertEqual(photo.delivery_format, "photo")
+        self.assertGreater(photo.generation, rich.generation)
+        for data, _ in self._field_buttons(h):
+            self.assertEqual(int(data.split(":")[1]), photo.id)
+
+        # И снова длинное → RICH: повторяемость пути.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, photo.id))
+        selected3 = [
+            data
+            for _l, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        await h.callback(selected3[0])
+        await h.text(self.LONG_VALUE)
+        self.assertEqual(
+            self._home_count(h),
+            homes_before,
+            "лишний HOME при повторном переходе в RICH",
+        )
+        rich2 = _only_active(h, draft.id)
+        self.assertEqual(rich2.delivery_format, "rich")
+        for data, _ in self._field_buttons(h):
+            self.assertEqual(int(data.split(":")[1]), rich2.id)
+
+        # Все три замены доставлены и видны в истории как отдельные версии.
+        rows = self._instances(h, draft.id)
+        self.assertEqual(len([r for r in rows if r[1] == "active"]), 1)
+        self.assertEqual(len(rows), 4, "промежуточные версии потеряны")
+
+
 # --- приёмка поля и правка на месте -----------------------------------------
 
 

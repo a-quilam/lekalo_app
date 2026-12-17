@@ -30,7 +30,9 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
+from enum import Enum
 from functools import partial
 from typing import Any, Callable
 
@@ -56,6 +58,7 @@ from announcement_format import (
 )
 from announcement_instances import (
     ALLOWED_DELIVERY_FORMATS,
+    AnnouncementInstance,
     archive_instance,
     get_active_instance,
     get_instance,
@@ -76,6 +79,7 @@ from announcement_store import (
     PUBLICATION_STATUS_SENT,
     AnnouncementActorError,
     AnnouncementConflictError,
+    AnnouncementDraftDetails,
     AnnouncementError,
     AnnouncementFieldState,
     AnnouncementNotFoundError,
@@ -445,6 +449,38 @@ def _nav_stack(ui: dict[str, Any]) -> list[dict[str, Any]]:
         stack = []
         ui["nav_stack"] = stack
     return stack
+
+
+def _rebind_editor_path_after_delivery(
+    ui: dict[str, Any],
+    *,
+    draft_id: int,
+    old_id: int,
+    new_id: int,
+    revision: int,
+) -> None:
+    """
+    Адресный перенос навигационного пути на новый экземпляр (ТЗ v3 §2.4).
+
+    Вызывать только после проверки receipt и принадлежности текущего пути:
+    стек переносится адресно (draft + старый instance + экраны редактора),
+    без глобальной замены IDs во всех словарях. `NAV_PHOTOS` сознательно
+    не включён — это отдельный существующий маршрут.
+    """
+    if ui.get("draft_id") != draft_id:
+        return
+    for entry in _nav_stack(ui):
+        if (
+            isinstance(entry, dict)
+            and entry.get("draft_id") == draft_id
+            and entry.get("instance_id") == old_id
+            and entry.get("screen") in EDITOR_SCREENS
+        ):
+            entry["instance_id"] = new_id
+            entry["revision"] = revision
+    for key in ("field_instance_id", "field_input"):
+        if ui.get(key) == old_id:
+            ui[key] = new_id
 
 
 def _nav_reset(ui: dict[str, Any]) -> None:
@@ -3203,12 +3239,39 @@ async def _save_catalog_extra_value(
     _set_details(ui, updated)
     _clear_active(ui)
     if updated.publication_sent:
-        applied = await _apply_immediately(update, context, updated)
-        updated = _reload_details(update, updated)
-        if applied is None:
+        result = await _apply_immediately(update, context, updated)
+        if result.status is _ApplyStatus.NOT_APPLIED:
             return await _render_extras(
-                update, context, updated, notice=APPLY_FAILED_TEXT
+                update,
+                context,
+                result.details or updated,
+                notice=APPLY_FAILED_TEXT,
             )
+        if result.status is _ApplyStatus.SUPERSEDED:
+            # §2.5: короткая штатная реакция на устаревший результат,
+            # без HOME и без правки чужой версии.
+            await _answer(update, STALE_TEXT, alert=True)
+            return AW_EXTRAS
+        instance = result.instance
+        if result.status is _ApplyStatus.DELIVERED_UI_PENDING:
+            # §2.3: одна попытка восстановления управления по receipt,
+            # без повторной отправки.
+            instance = await _recover_pending_instance(update, context, result)
+            if instance is None:
+                await _render(
+                    update,
+                    context,
+                    tr("wizard.apply.upravlenie_ne_vosstanovleno"),
+                )
+                return AW_EXTRAS
+        updated = result.details or updated
+        return await _render_extras(
+            update,
+            context,
+            updated,
+            instance_id=int(instance.id) if instance is not None else None,
+            notice=notice,
+        )
     return await _render_extras(update, context, updated, notice=notice)
 
 
@@ -3703,14 +3766,14 @@ async def _save_question_value(
         # Отдельной кнопки «Применить изменения» нет, поэтому после
         # сохранения значения новая версия заменяет прошлую, а автор
         # видит экран завершения с обновлённым постом выше.
-        applied = await _apply_immediately(update, context, updated)
-        if applied is None:
+        result = await _apply_immediately(update, context, updated)
+        if result.status is _ApplyStatus.NOT_APPLIED:
             # Причину уже показал `_finish_and_deliver` (лимит, ошибка
             # сборки, отправка): перекрывать её нельзя. Ввод остаётся в
             # чате — доставка не подтверждена (2.5.3 §7). Если причина —
             # превышение лимита, автор видит КОРОТКУЮ ошибку и может
             # сократить текст сразу: вопрос остаётся открытым.
-            refusal = _length_check(update, updated)
+            refusal = _length_check(update, result.details or updated)
             if refusal is not None:
                 fields = _askable_fields(_load_fields(user_id, updated.draft_id))
                 found = _find_field(fields, field.brick_id)
@@ -3718,7 +3781,7 @@ async def _save_question_value(
                     return await _render_question(
                         update,
                         context,
-                        updated,
+                        result.details or updated,
                         fields,
                         found[0],
                         editing=True,
@@ -3734,6 +3797,23 @@ async def _save_question_value(
                     alert=True,
                 )
             return AW_PREVIEW
+        if result.status is _ApplyStatus.SUPERSEDED:
+            # §2.5: короткая штатная реакция на устаревший результат,
+            # без HOME и без правки чужой версии.
+            await _answer(update, STALE_TEXT, alert=True)
+            return AW_PREVIEW
+        instance = result.instance
+        if result.status is _ApplyStatus.DELIVERED_UI_PENDING:
+            # §2.3: одна попытка восстановления управления по receipt,
+            # без повторной отправки.
+            instance = await _recover_pending_instance(update, context, result)
+            if instance is None:
+                await _render(
+                    update,
+                    context,
+                    tr("wizard.apply.upravlenie_ne_vosstanovleno"),
+                )
+                return AW_PREVIEW
         if drop_input:
             # Ввод удаляется только после ПОДТВЕРЖДЁННОЙ доставки.
             await _drop_accepted_input(update, context, f"aw:{field.brick_id}")
@@ -3746,13 +3826,15 @@ async def _save_question_value(
             # временный вопрос. Значение сохранено и применено — вопрос
             # закрывается, управление возвращается анонсу; экрана
             # «Применить изменения»/«Обзор» в этом сценарии нет.
+            # B1 (§2.5): field_edit_instance — только признак исходного
+            # маршрута; управление показывается на новом экземпляре.
             ui.pop("field_edit", None)
             await _close_service_screen(update, context)
             await _show_announcement_controls(
                 update,
                 context,
-                applied,
-                instance=_instance_for(applied, field_edit_instance),
+                result.details,
+                instance=instance,
             )
         return AW_PREVIEW
     return await _advance_question(
@@ -4594,6 +4676,9 @@ async def _save_field_input_value(
     списку полей.
     """
     ui = _ui(context)
+    # §2.4: координаты исходного экрана — до любых `_clear_active`/`_apply`.
+    page_before = _field_input_page(ui)
+    original_instance_id = int(instance.id)
     # 2.5.4 §3: снимок значения ДО правки — по нему «Отменить» на экране
     # ошибки длины вернёт последнее опубликованное значение. Снимок берётся
     # до записи, только для доставленного анонса и только для текста: у
@@ -4626,12 +4711,12 @@ async def _save_field_input_value(
     fresh = updated
     if updated.publication_sent:
         # H3: правка доставленного анонса применяется сразу — кнопки
-        # «Применить изменения» нет. `None` — версия не обновлена (лимит,
-        # ошибка сборки): причину уже показал `_finish_and_deliver`, данные
-        # и фото целы, клавиатура ввода восстанавливается.
-        applied = await _apply_immediately(update, context, updated)
-        fresh = _reload_details(update, updated)
-        if applied is None:
+        # «Применить изменения» нет. NOT_APPLIED — версия не обновлена
+        # (лимит, ошибка сборки): причину уже показал `_finish_and_deliver`,
+        # данные и фото целы, клавиатура ввода восстанавливается.
+        result = await _apply_immediately(update, context, updated)
+        if result.status is _ApplyStatus.NOT_APPLIED:
+            fresh = result.details or updated
             refusal = _length_check(update, fresh)
             if refusal is not None and draft_edit_snapshot is not None:
                 # 2.5.4 §3: превышение лимита — отдельный экран с двумя
@@ -4654,13 +4739,67 @@ async def _save_field_input_value(
             return await _field_input_error(
                 update, context, fresh, instance, field, message
             )
+        if result.status is _ApplyStatus.SUPERSEDED:
+            # §2.5: короткая штатная реакция на устаревший результат,
+            # без HOME и без правки чужой версии.
+            await _answer(update, STALE_TEXT, alert=True)
+            return AW_PREVIEW
+        instance = result.instance
+        if result.status is _ApplyStatus.DELIVERED_UI_PENDING:
+            # §2.3: одна попытка восстановления управления по receipt,
+            # без повторной отправки.
+            instance = await _recover_pending_instance(update, context, result)
+            if instance is None:
+                await _render(
+                    update,
+                    context,
+                    tr("wizard.apply.upravlenie_ne_vosstanovleno"),
+                )
+                return AW_PREVIEW
+        fresh = result.details or updated
+        # 2.5.4 §3 / §2.4: правка применена — незавершённой правки этого
+        # поля больше нет, снимок «до правки» снимается. Снимок ошибки
+        # длины берётся ТОЛЬКО после доказанного успешного применения.
+        _drop_length_edit(_user_id(update), updated.draft_id, field.brick_id)
+        if drop_input:
+            # Ввод удаляется только после ПОДТВЕРЖДЁННОГО сохранения
+            # (2.5.3 §7).
+            await _drop_accepted_input(update, context, f"aw:{field.brick_id}")
+        logger.debug(
+            "Правка поля #%s применена: экземпляр #%s (был #%s)",
+            field.brick_id,
+            instance.id,
+            original_instance_id,
+        )
+        if stay:
+            # Множественный выбор: перерисовываем клавиатуру по СВЕЖЕМУ
+            # полю, иначе отметки ✅ остались бы от значения до сохранения
+            # (§2.4: рендер на новом экземпляре).
+            fresh_field = _field_for_input(
+                _user_id(update), fresh, instance.id, field.brick_id
+            )
+            if fresh_field is not None:
+                return await _show_field_input(
+                    update, context, fresh, instance, fresh_field
+                )
+            return await _render_field_list(
+                update,
+                context,
+                fresh,
+                instance_id=int(instance.id),
+                page=page_before,
+            )
+        return await _render_field_list(
+            update,
+            context,
+            fresh,
+            instance_id=int(instance.id),
+            page=page_before,
+        )
+    _drop_length_edit(_user_id(update), updated.draft_id, field.brick_id)
     if drop_input:
         # Ввод удаляется только после ПОДТВЕРЖДЁННОГО сохранения (2.5.3 §7).
         await _drop_accepted_input(update, context, f"aw:{field.brick_id}")
-    # 2.5.4 §3: правка применена — незавершённой правки этого поля больше
-    # нет, снимок «до правки» снимается (следующая ошибка длины возьмёт
-    # свежий, уже опубликованный снимок).
-    _drop_length_edit(_user_id(update), updated.draft_id, field.brick_id)
     if stay:
         # Множественный выбор: перерисовываем клавиатуру по СВЕЖЕМУ полю,
         # иначе отметки ✅ остались бы от значения до сохранения.
@@ -6198,11 +6337,11 @@ async def _save_extra_value(
     if updated.publication_sent:
         # H3: правка доставленного анонса применяется сразу — кнопки
         # «Применить изменения» больше нет.
-        applied = await _apply_immediately(update, context, updated)
-        fresh = _reload_details(update, updated)
-        if applied is None:
+        result = await _apply_immediately(update, context, updated)
+        if result.status is _ApplyStatus.NOT_APPLIED:
             # Доставка не подтверждена (лимит/ошибка): причину уже показал
             # `_finish_and_deliver`, а ввод остаётся в чате (2.5.3 §7).
+            fresh = result.details or updated
             refusal = _length_check(update, fresh)
             notice_failed = (
                 _length_refusal_text(refusal, photos=len(fresh.publication_photos))
@@ -6210,12 +6349,36 @@ async def _save_extra_value(
                 else APPLY_FAILED_TEXT
             )
             return await _render_extras(update, context, fresh, notice=notice_failed)
+        if result.status is _ApplyStatus.SUPERSEDED:
+            # §2.5: короткая штатная реакция на устаревший результат,
+            # без HOME и без правки чужой версии.
+            await _answer(update, STALE_TEXT, alert=True)
+            return AW_EXTRAS
+        instance = result.instance
+        if result.status is _ApplyStatus.DELIVERED_UI_PENDING:
+            # §2.3: одна попытка восстановления управления по receipt,
+            # без повторной отправки.
+            instance = await _recover_pending_instance(update, context, result)
+            if instance is None:
+                await _render(
+                    update,
+                    context,
+                    tr("wizard.apply.upravlenie_ne_vosstanovleno"),
+                )
+                return AW_EXTRAS
         if drop_input:
             # Ввод удаляется только после ПОДТВЕРЖДЁННОЙ доставки.
             await _drop_accepted_input(update, context, f"aw:{extra.brick_id}")
-        updated = fresh
+        updated = result.details or updated
         notice = notice or tr(
             "wizard.save_extra_value.znachenie_sohraneno_anons_obnovlen"
+        )
+        return await _render_extras(
+            update,
+            context,
+            updated,
+            instance_id=int(instance.id) if instance is not None else None,
+            notice=notice,
         )
     return await _render_extras(update, context, updated, notice=notice)
 
@@ -6831,33 +6994,254 @@ def _reload_details(update: Update, details):
         return details
 
 
+class _ApplyStatus(str, Enum):
+    """Итог попытки применить правку к доставленному анонсу (ТЗ v3 §2.2)."""
+
+    APPLIED = "applied"
+    NOT_APPLIED = "not_applied"
+    DELIVERED_UI_PENDING = "delivered_ui_pending"
+    SUPERSEDED = "superseded"
+
+
+@dataclass(frozen=True)
+class _DeliveryReceipt:
+    """Локальное доказательство результата конкретной операции доставки."""
+
+    draft_id: int
+    actor_id: int  # Telegram actor
+    chat_id: int
+    saved_revision: int  # из результата save, не ревизия до save
+    final_revision: int  # из результата записи sent/in-place
+    previous_instance_id: int | None
+    previous_generation: int | None
+    previous_format: str | None
+    message_ids: tuple[int, ...]  # из подтверждённой операции
+    fingerprint: str
+    delivery_format: str
+    instance_id: int | None  # непосредственно из регистрации/правки
+    generation: int | None
+
+
+@dataclass(frozen=True)
+class _ImmediateApplyResult:
+    """Результат `_apply_immediately` для вызывающего слоя (ТЗ v3 §2)."""
+
+    status: _ApplyStatus
+    details: AnnouncementDraftDetails | None = None
+    instance: AnnouncementInstance | None = None
+    receipt: _DeliveryReceipt | None = None
+
+
+@dataclass
+class _DeliveryOutcome:
+    """Контейнер, в который цепочка доставки кладёт receipt (ТЗ v3 §2.2).
+
+    Создаётся каждым вызовом `_apply_immediately` и передаётся вниз по
+    `_finish_and_deliver` → `_apply_in_place_change` / `_promote_live_post`
+    / `_run_announcement_publication`. Точки подтверждённой доставки
+    заполняют `receipt`/`status`; при прямых вызовах `_finish_and_deliver`
+    (B3) контейнер не передаётся — запись не ведётся.
+    """
+
+    receipt: _DeliveryReceipt | None = None
+    status: _ApplyStatus | None = None
+    # Отпечаток плана этой операции (пишет `_finish_and_deliver` до
+    # ветвления): сверка после доставки отличает «нашу» версию от чужой.
+    fingerprint: str | None = None
+
+
 async def _apply_immediately(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     details,
-):
+) -> _ImmediateApplyResult:
     """
     H3 (требование B): сохранить правку готового анонса сразу.
 
     Кнопки «Применить изменения» больше нет, поэтому каждое сохранённое
     значение заменяет доставленную версию без промежуточного действия.
-    Возвращает свежие детали, если новая версия действительно ушла, и
-    `None`, когда применять нечего (анонс ещё не доставлен) или применить
-    не удалось — тогда `_finish_and_deliver` уже показал причину, и
-    вызывающий слой не должен её перекрывать.
+
+    Возвращает явный `_ImmediateApplyResult` (ТЗ v3 §2): `APPLIED` — новая
+    версия действительно ушла и активный экземпляр принадлежит этой операции;
+    `NOT_APPLIED` — применять нечего (анонс не доставлен) или доставку не
+    удалось подтвердить; `DELIVERED_UI_PENDING` — контент подтверждён, но
+    управление не восстановлено; `SUPERSEDED` — операция проиграла гонку.
+    Причина неуспеха уже показана `_finish_and_deliver`; вызывающий слой
+    не должен её перекрывать.
     """
     if not details.publication_sent or _edit_blocked(details):
-        return None
-    await _finish_and_deliver(update, context, details)
+        return _ImmediateApplyResult(status=_ApplyStatus.NOT_APPLIED)
+    # Прежний active A и его данные — до доставки (ТЗ v3 §2.3).
+    previous = _active_instance_record(details.draft_id)
+    previous_format = previous.delivery_format if previous else None
+    outcome = _DeliveryOutcome()
+    base_revision = int(details.revision)
+    await _finish_and_deliver(
+        update, context, details, outcome=outcome, base_revision=base_revision
+    )
     try:
         fresh = _session_details(_user_id(update), details.draft_id)
     except AnnouncementError:
+        return _ImmediateApplyResult(status=_ApplyStatus.NOT_APPLIED)
+    # §2.3: сверка авторизованных деталей с тем, что именно эта операция
+    # доставила. Отличие хотя бы по одному признаку — результат уже не наш:
+    # автор видит короткую штатную реакцию, HOME не показывается.
+    if (
+        int(fresh.draft_id) != int(details.draft_id)
+        or int(fresh.revision) < base_revision
+        or not fresh.publication_sent
+        or _has_pending_changes(update, fresh)
+        or fresh.delivery_fingerprint != outcome.fingerprint
+    ):
+        if receipt := outcome.receipt:
+            # Доставка подтверждена, но её учтённая версия уже не наша:
+            # выбор «произвольного active» задним числом запрещён (§2.3).
+            return _ImmediateApplyResult(
+                status=_ApplyStatus.SUPERSEDED, details=fresh, receipt=receipt
+            )
+        return _ImmediateApplyResult(status=_ApplyStatus.NOT_APPLIED)
+    instance = _active_instance_record(fresh.draft_id)
+    if instance is not None and instance.draft_id == fresh.draft_id:
+        # §2.3: активный экземпляр принимается только если он — результат
+        # ИМЕННО этой доставки: адреса совпадают с подтверждённым receipt
+        # (или с delivered_message_ids этой версии). Произвольный active
+        # задним числом для заполнения receipt не выбирается.
+        registered_ids = tuple(
+            int(item) for item in (instance.message_ids or ()) if item is not None
+        )
+        if outcome.receipt is not None and outcome.receipt.message_ids:
+            expected_ids = tuple(int(item) for item in outcome.receipt.message_ids)
+        else:
+            expected_ids = tuple(
+                int(item)
+                for item in (fresh.delivered_message_ids or ())
+                if item is not None
+            )
+        if not expected_ids or registered_ids != expected_ids:
+            instance = None
+    if instance is None:
+        # §2.3: контент подтверждён (receipt есть), но экземпляр в БД не
+        # зарегистрирован — управление не восстановлено, успехом это не
+        # считается: один recovery делает вызывающий слой (§2.3).
+        if outcome.receipt is not None:
+            return _ImmediateApplyResult(
+                status=_ApplyStatus.DELIVERED_UI_PENDING,
+                details=fresh,
+                receipt=outcome.receipt,
+            )
+        return _ImmediateApplyResult(status=_ApplyStatus.NOT_APPLIED)
+    ui = _ui(context)
+    if ui.get("draft_id") == fresh.draft_id and previous is not None:
+        # Адресный перенос пути редактора на B (или обновление revision при
+        # правке на месте — old_id == new_id) до рендера вызывающего слоя.
+        _rebind_editor_path_after_delivery(
+            ui,
+            draft_id=fresh.draft_id,
+            old_id=previous.id,
+            new_id=instance.id,
+            revision=int(fresh.revision),
+        )
+    return _ImmediateApplyResult(
+        status=_ApplyStatus.APPLIED,
+        details=fresh,
+        instance=instance,
+        receipt=_build_delivery_receipt(
+            update,
+            fresh,
+            previous,
+            previous_format,
+            instance,
+            base_revision,
+        ),
+    )
+
+
+def _build_delivery_receipt(
+    update: Update,
+    fresh,
+    previous,
+    previous_format: str | None,
+    instance,
+    base_revision: int,
+) -> _DeliveryReceipt:
+    """Собирает receipt подтверждённой доставки (ТЗ v3 §2.2).
+
+    `previous_*` — данные активного экземпляра, захваченного ДО доставки;
+    остальное — из авторизованных деталей и зарегистрированного экземпляра.
+    """
+    return _DeliveryReceipt(
+        draft_id=fresh.draft_id,
+        actor_id=_user_id(update),
+        chat_id=ctx.chat(update).id,
+        saved_revision=base_revision,
+        final_revision=int(fresh.revision),
+        previous_instance_id=previous.id if previous else None,
+        previous_generation=previous.generation if previous else None,
+        previous_format=previous_format,
+        message_ids=tuple(instance.message_ids),
+        fingerprint=fresh.delivery_fingerprint or "",
+        delivery_format=fresh.publication_progress.get("format")
+        or instance.delivery_format
+        or "",
+        instance_id=instance.id,
+        generation=instance.generation,
+    )
+
+
+async def _recover_pending_instance(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    result: _ImmediateApplyResult,
+):
+    """§2.3: одна попытка восстановления управления по receipt.
+
+    Повторной отправки нет: `_ensure_delivered_instance` регистрирует
+    экземпляр/панель для уже доставленных `message_ids`. `None` —
+    восстановить не удалось: вызывающий слой показывает честное сообщение
+    из централизованного каталога и не считает доставку неуспешной.
+    """
+    receipt = result.receipt
+    if receipt is None or not receipt.message_ids:
         return None
-    if not fresh.publication_sent:
+    photos = tuple(
+        getattr(result.details, "publication_photos", ()) or ()
+        if result.details is not None
+        else ()
+    )
+    instance = await _ensure_delivered_instance(
+        context.bot,
+        receipt.chat_id,
+        receipt.draft_id,
+        list(receipt.message_ids),
+        photos,
+        fingerprint=receipt.fingerprint or None,
+        format=receipt.delivery_format or None,
+    )
+    if instance is None:
         return None
-    if _has_pending_changes(update, fresh):
+    ui = _ui(context)
+    if (
+        ui.get("draft_id") == receipt.draft_id
+        and receipt.previous_instance_id is not None
+    ):
+        _rebind_editor_path_after_delivery(
+            ui,
+            draft_id=receipt.draft_id,
+            old_id=receipt.previous_instance_id,
+            new_id=instance.id,
+            revision=int(getattr(result.details, "revision", 0) or 0),
+        )
+    return instance
+
+
+def _active_instance_record(draft_id: int):
+    """Активный экземпляр черновика или None (ошибка чтения — None)."""
+    try:
+        with SessionLocal() as session:
+            return get_active_instance(session, draft_id)
+    except Exception:  # noqa: BLE001 — ошибка чтения не ломает маршрут
+        logger.warning("Активный экземпляр #%s не прочитан", draft_id)
         return None
-    return fresh
 
 
 async def _resume_current(
@@ -7664,6 +8048,8 @@ async def _finish_and_deliver(
     details,
     *,
     notice: str | None = None,
+    outcome: "_DeliveryOutcome | None" = None,
+    base_revision: int | None = None,
 ) -> int:
     """
     Собирает анонс из текущих данных и сразу доставляет его в этот чат.
@@ -7671,6 +8057,10 @@ async def _finish_and_deliver(
     Это финальный шаг мастера: отдельного подтверждения и кнопки
     «опубликовать» нет. Повторный вызов с тем же содержимым не отправляет
     дубль: если такая версия уже доставлена, показывается экран действий.
+
+    B1 (ТЗ v3 §2.2): `outcome` — контейнер немедленного применения; точки
+    подтверждённой доставки кладут в него receipt (id сообщений, отпечаток,
+    формат). Прямые вызовы (без `outcome`) работают как раньше.
     """
     user_id = _user_id(update)
     if not _is_private_chat(update):
@@ -7733,12 +8123,45 @@ async def _finish_and_deliver(
     if refusal is not None:
         return await _render_length_refusal(update, context, preview, refusal)
     current = _delivery_fingerprint(preview.html, preview.draft.photos)
+    if outcome is not None:
+        # ТЗ v3 §2.2: отпечаток именно этой операции — сверка после доставки
+        # отличает «наша» версия от чужой параллельной правки.
+        outcome.fingerprint = current
     if details.publication_status == PUBLICATION_STATUS_SENT:
         if (
             details.delivery_fingerprint == current
             and preview.draft.delivered_message_ids
         ):
-            # Ничего не изменилось: дубль не отправляем.
+            # Ничего не изменилось: дубль не отправляем. B1 (ТЗ v3 §2.2,
+            # точка 1): это подтверждённая no-op доставка — существующее
+            # активное управление и есть результат, receipt заполняется
+            # без новой отправки.
+            if outcome is not None:
+                no_op_instance = _active_instance_record(details.draft_id)
+                outcome.receipt = _DeliveryReceipt(
+                    draft_id=details.draft_id,
+                    actor_id=user_id,
+                    chat_id=ctx.chat(update).id,
+                    saved_revision=int(
+                        base_revision if base_revision is not None else details.revision
+                    ),
+                    final_revision=int(details.revision),
+                    previous_instance_id=no_op_instance.id if no_op_instance else None,
+                    previous_generation=(
+                        no_op_instance.generation if no_op_instance else None
+                    ),
+                    previous_format=(
+                        no_op_instance.delivery_format if no_op_instance else None
+                    ),
+                    message_ids=tuple(preview.draft.delivered_message_ids or ()),
+                    fingerprint=current,
+                    delivery_format=(details.publication_progress or {}).get("format")
+                    or (no_op_instance.delivery_format if no_op_instance else None)
+                    or "",
+                    instance_id=no_op_instance.id if no_op_instance else None,
+                    generation=no_op_instance.generation if no_op_instance else None,
+                )
+                outcome.status = _ApplyStatus.APPLIED
             return await _close_publication_without_screen(
                 update,
                 context,
@@ -7758,6 +8181,7 @@ async def _finish_and_deliver(
             preview,
             fingerprint=current,
             notice=notice,
+            outcome=outcome,
         )
         if in_place is not None:
             return in_place
@@ -7787,6 +8211,7 @@ async def _finish_and_deliver(
             html=preview.html,
             text=preview.html,
             photos=tuple(preview.draft.photos),
+            outcome=outcome,
         )
         if promoted is not None:
             # §18: итогового экрана нет — результат уходит ответом на
@@ -7815,7 +8240,12 @@ async def _finish_and_deliver(
         return await _render_preview_error(update, context, details, str(exc))
     _set_details(_ui(context), publication.draft)
     return await _run_announcement_publication(
-        update, context, publication, stale_live_ids=stale_live_ids
+        update,
+        context,
+        publication,
+        stale_live_ids=stale_live_ids,
+        outcome=outcome,
+        base_revision=base_revision,
     )
 
 
@@ -7827,6 +8257,8 @@ async def _promote_live_post(
     html: str,
     photos: tuple[str, ...],
     text: str | None = None,
+    outcome: "_DeliveryOutcome | None" = None,
+    base_revision: int | None = None,
 ):
     """
     Признаёт подтверждённый верхний блок готовым постом без новой отправки.
@@ -7950,6 +8382,28 @@ async def _promote_live_post(
         return None
     _set_details(_ui(context), promoted)
     wizard_live.forget_live_state(user_data)
+    if outcome is not None:
+        # B1 (ТЗ v3 §2.2, точка 2): живой блок признан доставленным —
+        # подтверждённые адреса и фактический формат показанного блока.
+        # Промоушен — только первая доставка, прежнего активного нет.
+        outcome.receipt = _DeliveryReceipt(
+            draft_id=details.draft_id,
+            actor_id=_user_id(update),
+            chat_id=ctx.chat(update).id,
+            saved_revision=int(
+                base_revision if base_revision is not None else details.revision
+            ),
+            final_revision=int(promoted.revision),
+            previous_instance_id=None,
+            previous_generation=None,
+            previous_format=None,
+            message_ids=tuple(int(item) for item in ids),
+            fingerprint=current,
+            delivery_format=live_format,
+            instance_id=None,
+            generation=None,
+        )
+        outcome.status = _ApplyStatus.APPLIED
     # §24/§30: подтверждённый пост становится активным экземпляром, прежний
     # активный архивируется. Для 2+ фото досылается одна панель управления.
     # Заменённые версии НЕ удаляются: они остаются архивными в истории.
@@ -8260,6 +8714,8 @@ async def _apply_in_place_change(
     *,
     fingerprint: str,
     notice: str | None = None,
+    outcome: "_DeliveryOutcome | None" = None,
+    base_revision: int | None = None,
 ) -> int | None:
     """
     Применяет правку доставленного анонса к его активному экземпляру (§26–28).
@@ -8371,6 +8827,49 @@ async def _apply_in_place_change(
             fresh = _session_details(_user_id(update), details.draft_id)
         except AnnouncementError:
             fresh = details
+        # B1 (ТЗ v3 §2.2): правка подтверждена Telegram, но запись в БД не
+        # состоялась — DELIVERED_UI_PENDING, receipt без instance_id.
+        if outcome is not None:
+            outcome.receipt = _DeliveryReceipt(
+                draft_id=details.draft_id,
+                actor_id=_user_id(update),
+                chat_id=chat_id,
+                saved_revision=int(
+                    base_revision if base_revision is not None else details.revision
+                ),
+                final_revision=int(fresh.revision),
+                previous_instance_id=instance.id,
+                previous_generation=instance.generation,
+                previous_format=getattr(instance, "delivery_format", None),
+                message_ids=tuple(instance.message_ids),
+                fingerprint=fingerprint,
+                delivery_format=plan.format.value,
+                instance_id=None,
+                generation=None,
+            )
+            outcome.status = _ApplyStatus.DELIVERED_UI_PENDING
+    else:
+        # B1 (ТЗ v3 §2.2, точка 3): правка на месте подтверждена Telegram и
+        # зафиксирована в БД — тот же экземпляр остаётся управлением.
+        if outcome is not None:
+            outcome.receipt = _DeliveryReceipt(
+                draft_id=details.draft_id,
+                actor_id=_user_id(update),
+                chat_id=chat_id,
+                saved_revision=int(
+                    base_revision if base_revision is not None else details.revision
+                ),
+                final_revision=int(fresh.revision),
+                previous_instance_id=instance.id,
+                previous_generation=instance.generation,
+                previous_format=getattr(instance, "delivery_format", None),
+                message_ids=tuple(instance.message_ids),
+                fingerprint=fingerprint,
+                delivery_format=plan.format.value,
+                instance_id=instance.id,
+                generation=instance.generation,
+            )
+            outcome.status = _ApplyStatus.APPLIED
     _set_details(_ui(context), fresh)
     return await _close_publication_without_screen(
         update,
@@ -8661,7 +9160,7 @@ async def _ensure_delivered_instance(
     *,
     fingerprint: str | None = None,
     format: str | None = None,
-) -> object | None:
+) -> AnnouncementInstance | None:
     """
     Регистрирует активный экземпляр доставленного анонса и его управление.
 
@@ -8835,6 +9334,8 @@ async def _run_announcement_publication(
     publication,
     *,
     stale_live_ids: Sequence[int] = (),
+    outcome: "_DeliveryOutcome | None" = None,
+    base_revision: int | None = None,
 ) -> int:
     """
     Отправляет только замороженный payload и сохраняет прогресс после каждой
@@ -8944,6 +9445,30 @@ async def _run_announcement_publication(
             draft_id,
             exc,
         )
+        # B1 (ТЗ v3 §2.2): отправка подтверждена Telegram, но запись в БД не
+        # состоялась — DELIVERED_UI_PENDING, receipt без instance_id; один
+        # recovery делает вызывающий слой.
+        if outcome is not None:
+            outcome.receipt = _DeliveryReceipt(
+                draft_id=draft_id,
+                actor_id=user_id,
+                chat_id=chat_id,
+                saved_revision=int(
+                    base_revision
+                    if base_revision is not None
+                    else publication.draft.revision
+                ),
+                final_revision=int(publication.draft.revision),
+                previous_instance_id=None,
+                previous_generation=None,
+                previous_format=None,
+                message_ids=tuple(int(item) for item in sent_ids),
+                fingerprint=_delivery_fingerprint(publication.text, publication.photos),
+                delivery_format=str(progress.get("format") or ""),
+                instance_id=None,
+                generation=None,
+            )
+            outcome.status = _ApplyStatus.DELIVERED_UI_PENDING
         # Подтверждённые id уже есть в памяти: сохраняем их как прогресс,
         # чтобы следующая попытка дослала только недостающее.
         _persist_progress(progress)
@@ -9008,6 +9533,30 @@ async def _run_announcement_publication(
         except Exception as exc:  # noqa: BLE001 — адреса лишь UI-состояние
             logger.info("Адреса живого блока #%s не очищены: %s", draft_id, exc)
     _set_details(_ui(context), details)
+    # B1 (ТЗ v3 §2.2, точка 4): отправка подтверждена Telegram и
+    # зафиксирована в БД (sent_ids/fingerprint). Формат — из прогресса
+    # публикации (whitelist `ALLOWED_DELIVERY_FORMATS` в store).
+    if outcome is not None:
+        outcome.receipt = _DeliveryReceipt(
+            draft_id=draft_id,
+            actor_id=user_id,
+            chat_id=chat_id,
+            saved_revision=int(
+                base_revision
+                if base_revision is not None
+                else publication.draft.revision
+            ),
+            final_revision=int(details.revision),
+            previous_instance_id=None,
+            previous_generation=None,
+            previous_format=None,
+            message_ids=tuple(int(item) for item in sent_ids),
+            fingerprint=_delivery_fingerprint(publication.text, publication.photos),
+            delivery_format=str(progress.get("format") or ""),
+            instance_id=None,
+            generation=None,
+        )
+        outcome.status = _ApplyStatus.APPLIED
     return await _close_publication_without_screen(
         update,
         context,
@@ -9441,14 +9990,35 @@ async def _add_photo_to_delivered(
         )
     _set_details(_ui(context), batch.details)
     fresh = None
+    delivered_instance_id = None
     if batch.changed:
         # H3: правка доставленного анонса применяется сразу — новая версия
         # заменяет прошлую без кнопки «Применить изменения».
-        fresh = await _apply_immediately(update, context, batch.details)
-        if fresh is None:
+        result = await _apply_immediately(update, context, batch.details)
+        if result.status is _ApplyStatus.NOT_APPLIED:
             # Доставка не подтверждена: `_finish_and_deliver` уже показал
             # причину, а ввод остаётся в чате — автор видит свой снимок.
             return AW_PREVIEW
+        if result.status is _ApplyStatus.SUPERSEDED:
+            # §2.5: короткая штатная реакция на устаревший результат,
+            # без HOME и без правки чужой версии.
+            await _answer(update, STALE_TEXT, alert=True)
+            return AW_PREVIEW
+        instance = result.instance
+        if result.status is _ApplyStatus.DELIVERED_UI_PENDING:
+            # §2.3: одна попытка восстановления управления по receipt,
+            # без повторной отправки.
+            instance = await _recover_pending_instance(update, context, result)
+            if instance is None:
+                await _render(
+                    update,
+                    context,
+                    tr("wizard.apply.upravlenie_ne_vosstanovleno"),
+                )
+                return AW_PREVIEW
+        fresh = result.details or batch.details
+        if instance is not None:
+            delivered_instance_id = int(instance.id)
     if batch.changed or batch.duplicate:
         # Ввод удаляется только после подтверждённой доставки.
         await screen.drop_user_input(update, context)
@@ -9456,6 +10026,7 @@ async def _add_photo_to_delivered(
         update,
         context,
         fresh or batch.details,
+        instance_id=delivered_instance_id,
         notice=wizard_photos.batch_notice(batch),
     )
 
@@ -9494,12 +10065,33 @@ async def _close_photo_batch(
         # снимку не появляется.
         fresh = details
         if result.changed:
-            applied = await _apply_immediately(update, context, details)
-            if applied is None:
+            apply_result = await _apply_immediately(update, context, details)
+            if apply_result.status is _ApplyStatus.NOT_APPLIED:
                 # Доставка не подтверждена: `_finish_and_deliver` уже показал
                 # причину, прежняя версия остаётся рабочей, ввод не удаляем.
                 return AW_PREVIEW
-            fresh = applied
+            if apply_result.status is _ApplyStatus.SUPERSEDED:
+                # §2.5: короткая штатная реакция, без HOME и без правки
+                # чужой версии.
+                await _answer(update, STALE_TEXT, alert=True)
+                return AW_PREVIEW
+            instance = apply_result.instance
+            if apply_result.status is _ApplyStatus.DELIVERED_UI_PENDING:
+                # §2.3: одна попытка восстановления управления по receipt,
+                # без повторной отправки.
+                instance = await _recover_pending_instance(
+                    update, context, apply_result
+                )
+                if instance is None:
+                    await _render(
+                        update,
+                        context,
+                        tr("wizard.apply.upravlenie_ne_vosstanovleno"),
+                    )
+                    return AW_PREVIEW
+            fresh = apply_result.details or details
+            if instance is not None:
+                delivered_instance_id = int(instance.id)
         if result.rejected:
             # Лимит 10: принятые снимки уже применены одной заменой, ввод
             # остаётся в чате — автор видит, что именно не принято.
@@ -9507,6 +10099,7 @@ async def _close_photo_batch(
                 update,
                 context,
                 fresh,
+                instance_id=delivered_instance_id,
                 notice=wizard_photos.limit_notice(result),
             )
         if result.changed or result.duplicate:
@@ -9515,6 +10108,7 @@ async def _close_photo_batch(
             update,
             context,
             fresh,
+            instance_id=delivered_instance_id,
             notice=wizard_photos.batch_notice(result),
         )
     if result.rejected:
@@ -10391,8 +10985,39 @@ async def handle_extras_callback(
             # H3 (требование A): удаление применяется сразу, как и ввод.
             # Последнее удалённое поле возвращает анонс к каноническому
             # тексту без отдельного подтверждения.
-            await _apply_immediately(update, context, updated)
-            updated = _reload_details(update, updated)
+            result = await _apply_immediately(update, context, updated)
+            if result.status is _ApplyStatus.NOT_APPLIED:
+                # Сбой применения не считаем успехом удаления: штатная
+                # причина уже показана, экран рисуется на текущей версии.
+                return await _render_extras(
+                    update,
+                    context,
+                    result.details or updated,
+                    notice=APPLY_FAILED_TEXT,
+                )
+            if result.status is _ApplyStatus.SUPERSEDED:
+                # §2.5: короткая штатная реакция, без HOME.
+                await _answer(update, STALE_TEXT, alert=True)
+                return AW_EXTRAS
+            instance = result.instance
+            if result.status is _ApplyStatus.DELIVERED_UI_PENDING:
+                # §2.3: одна попытка восстановления управления по receipt.
+                instance = await _recover_pending_instance(update, context, result)
+                if instance is None:
+                    await _render(
+                        update,
+                        context,
+                        tr("wizard.apply.upravlenie_ne_vosstanovleno"),
+                    )
+                    return AW_EXTRAS
+            updated = result.details or updated
+            return await _render_extras(
+                update,
+                context,
+                updated,
+                instance_id=int(instance.id) if instance is not None else None,
+                notice=notice,
+            )
         return await _render_extras(update, context, updated, notice=notice)
     if action == "aw_exedit" and len(parts) == 4:
         if not all(item.isdigit() for item in parts[1:]):
@@ -10812,12 +11437,34 @@ async def handle_preview_callback(
                     "wizard.handle_preview_callback.foto_udaleno", exc=_short(exc, 300)
                 ),
             )
+        delivered_instance_id = None
         if updated.publication_sent:
             # H3: удаление фото у доставленного анонса тоже применяется
             # сразу — иначе без кнопки «Применить изменения» правка
             # осталась бы только в черновике.
-            fresh = await _apply_immediately(update, context, updated)
-            updated = fresh or _reload_details(update, updated)
+            result = await _apply_immediately(update, context, updated)
+            if result.status is _ApplyStatus.NOT_APPLIED:
+                # Причину уже показала цепочка доставки; успех удаления
+                # не объявляем.
+                return AW_PREVIEW
+            if result.status is _ApplyStatus.SUPERSEDED:
+                # §2.5: короткая штатная реакция, без HOME.
+                await _answer(update, STALE_TEXT, alert=True)
+                return AW_PREVIEW
+            instance = result.instance
+            if result.status is _ApplyStatus.DELIVERED_UI_PENDING:
+                # §2.3: одна попытка восстановления управления по receipt.
+                instance = await _recover_pending_instance(update, context, result)
+                if instance is None:
+                    await _render(
+                        update,
+                        context,
+                        tr("wizard.apply.upravlenie_ne_vosstanovleno"),
+                    )
+                    return AW_PREVIEW
+            updated = result.details or updated
+            if instance is not None:
+                delivered_instance_id = int(instance.id)
         _set_details(_ui(context), updated)
         await _answer(update, tr("alerts.wizard.foto_udaleno"))
         await screen.cleanup_preview(context, ctx.chat(update).id, ctx.data(context))
@@ -10825,6 +11472,7 @@ async def handle_preview_callback(
             update,
             context,
             updated,
+            instance_id=delivered_instance_id,
             notice=tr("wizard.handle_preview_callback.foto_udaleno_chtoby_zamenit"),
             page=index // PHOTO_PAGE_SIZE,
             answered=True,
@@ -10870,11 +11518,33 @@ async def handle_preview_callback(
                 ),
                 answered=True,
             )
+        delivered_instance_id = None
         if updated.publication_sent:
             # H3: очистка коллекции применяется сразу, как и удаление одного
             # снимка: иначе готовый пост навсегда остался бы с фото.
-            fresh = await _apply_immediately(update, context, updated)
-            updated = fresh or _reload_details(update, updated)
+            result = await _apply_immediately(update, context, updated)
+            if result.status is _ApplyStatus.NOT_APPLIED:
+                # Причину уже показала цепочка доставки; успех очистки
+                # не объявляем.
+                return AW_PREVIEW
+            if result.status is _ApplyStatus.SUPERSEDED:
+                # §2.5: короткая штатная реакция, без HOME.
+                await _answer(update, STALE_TEXT, alert=True)
+                return AW_PREVIEW
+            instance = result.instance
+            if result.status is _ApplyStatus.DELIVERED_UI_PENDING:
+                # §2.3: одна попытка восстановления управления по receipt.
+                instance = await _recover_pending_instance(update, context, result)
+                if instance is None:
+                    await _render(
+                        update,
+                        context,
+                        tr("wizard.apply.upravlenie_ne_vosstanovleno"),
+                    )
+                    return AW_PREVIEW
+            updated = result.details or updated
+            if instance is not None:
+                delivered_instance_id = int(instance.id)
         _set_details(_ui(context), updated)
         await _answer(update, tr("alerts.wizard.vse_fotografii_udaleny"))
         await screen.cleanup_preview(context, ctx.chat(update).id, ctx.data(context))
@@ -10882,6 +11552,7 @@ async def handle_preview_callback(
             update,
             context,
             updated,
+            instance_id=delivered_instance_id,
             notice=tr("wizard.handle_preview_callback.vse_fotografii_udaleny"),
             answered=True,
         )
