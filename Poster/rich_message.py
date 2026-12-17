@@ -666,8 +666,14 @@ def _validate_media_field(media: Any, way: str) -> None:
             media_id = item.id
             media_obj = item.media
         elif isinstance(item, Mapping):
-            media_id = item.get("id")
-            media_obj = item.get("media")
+            media_id_any = item.get("id")
+            media_obj_any: Any = item.get("media")
+            if not isinstance(media_id_any, str):
+                raise RichMessageError(
+                    "InputRichMessage.media: id элемента должен быть строкой."
+                )
+            media_id = media_id_any
+            media_obj = media_obj_any
         else:
             raise RichMessageError(
                 "InputRichMessage.media: ожидается InputRichMessageMedia "
