@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import re
 import unittest
+from datetime import date, timedelta
 from unittest.mock import patch
 
 from tests import ui_texts_expect as cat
@@ -1145,7 +1146,7 @@ class AntiRegressionTests(unittest.TestCase):
 
         # Успешный ввод переводит дальше без служебных сообщений.
         calls_before = len(h.calls)
-        await h.text("09.12.2026")
+        await h.text((date.today() + timedelta(days=30)).strftime("%d.%m.%Y"))
         self.assertEqual(_step_total(h.screen_text()), (3, 5), h.screen_text())
         new_messages = [
             call
