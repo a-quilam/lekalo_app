@@ -2331,10 +2331,38 @@ _MIGRATION_3_PLACE_SOFT_DELETE = Migration(
     requires_tables=("places",),
 )
 
+# Формат доставки анонсов: фактический формат Telegram-сообщения, которым
+# показан живой блок (`announcement_drafts.live_message_format`) или выдан
+# экземпляр (`announcement_instances.delivery_format`) — "text"/"photo"/
+# "album"/"rich". Ключевое требование: после рестарта процесса количество
+# `message_id` больше не является достаточным доказательством формата и
+# состава сообщения (Rich Message — одно сообщение с полным текстом и
+# коллажем; обычный текст, одиночное фото и альбом различаются составом).
+#
+# Строго добавочная миграция: четыре nullable-колонки без backfill. NULL —
+# сведения достоверно неизвестны (исторические записи): не объявлять старые
+# сообщения Rich Message, не придумывать состав ранее показанных блоков и не
+# восстанавливать отпечатки, которых не сохранилось; при следующей
+# синхронизации живой блок пересоздаётся по актуальному плану доставки, а
+# экземпляры остаются историческими без активных органов управления.
+# Версии 1–3 не редактируются: контрольные суммы сохраняются.
+_MIGRATION_4_ANNOUNCEMENT_DELIVERY_FORMAT = Migration(
+    version=4,
+    name="announcement_delivery_format",
+    statements=(
+        "ALTER TABLE announcement_drafts ADD COLUMN live_message_format TEXT",
+        "ALTER TABLE announcement_drafts ADD COLUMN live_photos_json TEXT",
+        "ALTER TABLE announcement_drafts ADD COLUMN live_fingerprint TEXT",
+        "ALTER TABLE announcement_instances ADD COLUMN delivery_format TEXT",
+    ),
+    requires_tables=("announcement_drafts", "announcement_instances"),
+)
+
 DEFAULT_MIGRATIONS: tuple[Migration, ...] = (
     MIGRATION_1_0_0_BASELINE,
     _MIGRATION_2_PLACE_PHOTOS,
     _MIGRATION_3_PLACE_SOFT_DELETE,
+    _MIGRATION_4_ANNOUNCEMENT_DELIVERY_FORMAT,
 )
 
 LATEST_VERSION = DEFAULT_MIGRATIONS[-1].version if DEFAULT_MIGRATIONS else 0

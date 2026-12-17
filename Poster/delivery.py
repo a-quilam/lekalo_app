@@ -69,6 +69,15 @@ logger = logging.getLogger(__name__)
 LIVE_LINK_PREVIEW = LinkPreviewOptions(is_disabled=True)
 FINAL_LINK_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
+
+class AnnouncementRichDeliveryError(RuntimeError):
+    """
+    Telegram не вернул подтверждённый message_id за Rich Message (ТЗ §7.3).
+
+    Операция НЕ считается доставленной: вызывающий слой не фиксирует успех
+    и не сохраняет пустой список идентификаторов.
+    """
+
 # Лимиты Telegram для одного анонса (после разбора entities, т.е. по
 # видимому тексту). Без фото — обычное сообщение, с фото — подпись.
 ANNOUNCEMENT_TEXT_LIMIT = 4096
@@ -149,25 +158,40 @@ def media_batches(photo_count: int) -> list[int]:
     return sizes
 
 
-def content_carries_keyboard(photo_count: int) -> bool:
+def content_carries_keyboard(
+    photo_count: int, format: str | None = None
+) -> bool:
     """
-    Может ли контент анонса сам нести inline-клавиатуру (spec §20–22).
+    Может ли контент анонса сам нести inline-клавиатуру (spec §20–22, ТЗ §9).
 
-    Без фото (`sendMessage`) и с одним (`sendPhoto`) — да: текст и кнопки в
-    одном сообщении. С 2+ фото — нет: `sendMediaGroup` общей клавиатуры не
-    принимает, а отдельное сообщение с полным текстом запрещено. Панель
-    управления в этом случае отправляет вызывающий код.
+    ТЗ §9: TEXT/PHOTO/RICH несут клавиатуру на контенте, ALBUM — нет (у
+    `sendMediaGroup` общей клавиатуры нет). Формат указывается, когда он
+    достоверно известен: Rich Message с десятью фото остаётся одним
+    сообщением с клавиатурой, а не «2+ фото». Без формата действует прежняя
+    эвристика по числу фото (исторические доставки: Rich не существовал).
     """
+    if format == "album":
+        return False
+    if format in ("text", "photo", "rich"):
+        return True
     return photo_count <= 1
 
 
-def needs_control_panel(photo_count: int) -> bool:
+def needs_control_panel(
+    photo_count: int, format: str | None = None
+) -> bool:
     """
-    Нужна ли отдельная панель управления после доставки контента (§22).
+    Нужна ли отдельная панель управления после доставки контента (§22, ТЗ §9).
 
-    Только для 2+ фото: у медиагруппы нет общей клавиатуры. Для 0/1 фото
-    кнопки живут на самом сообщении анонса, отдельная панель запрещена.
+    Только для обычного альбома. Для 0/1 фото и для Rich Message (любое
+    число фото) кнопки живут на самом сообщении анонса, отдельная панель
+    запрещена: Rich Message с десятью фото остаётся одним сообщением. Без
+    формата — прежняя эвристика по числу фото (исторические доставки).
     """
+    if format == "album":
+        return True
+    if format in ("text", "photo", "rich"):
+        return False
     return photo_count > 1
 
 
@@ -287,6 +311,30 @@ async def send_announcement_post(
     выключено в обоих случаях (U1b).
     """
     file_ids = [str(item) for item in photos if item]
+    # ТЗ §2.1: формат — технический производный содержимого. План строится
+    # здесь один раз: RICH уходит через sendRichMessage (одна операция,
+    # один message_id), остальные — прежними методами. Превышение Rich-
+    # лимитов бросает AnnouncementRichLimitError (ТЗ §14) ДО сети.
+    from announcement_format import (
+        AnnouncementFormat,
+        AnnouncementRichLimitError,
+        build_delivery_plan,
+    )
+
+    try:
+        plan = build_delivery_plan(text, file_ids)
+    except AnnouncementRichLimitError:
+        # ТЗ §14: содержимое не помещается даже в Rich Message — честный
+        # отказ ДО сети. Пользовательский текст даёт обработчик выше.
+        raise
+    if plan.format is AnnouncementFormat.RICH:
+        return await _send_rich_post(
+            bot, chat_id, text, file_ids, plan,
+            reply_markup=reply_markup,
+            progress=progress,
+            on_progress=on_progress,
+            live=live,
+        )
     keyboard = reply_markup if content_carries_keyboard(len(file_ids)) else None
     batches = media_batches(len(file_ids))
     operations = len(batches) if batches else 1
@@ -420,3 +468,70 @@ async def send_announcement_post(
         await _run(group_runner)
 
     return sent
+
+
+
+async def _send_rich_post(
+    bot,
+    chat_id: int,
+    text: str,
+    file_ids: list[str],
+    plan,
+    *,
+    reply_markup=None,
+    progress: dict | None = None,
+    on_progress=None,
+    live: bool = False,
+) -> list[int]:
+    """
+    Отправляет Rich Message как единый пост (ТЗ §5, §7).
+
+    Одна операция (`sendRichMessage`), один `message_id` (ТЗ §5.3).
+    `total = 1`, подтверждённая операция возвращает один идентификатор;
+    повторное продолжение завершённой операции не вызывает `sendRichMessage`
+    повторно (ТЗ §11.3). Клавиатура несётся на контенте (ТЗ §9).
+    """
+    from rich_message import send_rich_message
+
+    tracking = progress if progress is not None else ({} if on_progress else None)
+    if tracking is not None:
+        tracking["fingerprint"] = delivery_fingerprint(text, file_ids)
+        tracking["step"] = int(tracking.get("step") or 0)
+        tracking["ids"] = list(_progress_ids(tracking))
+        tracking["total"] = 1
+        # Продолжение завершённой операции НЕ отправляет sendRichMessage
+        # повторно (ТЗ §11.3): подтверждённый id уже в прогрессе.
+        if tracking["step"] >= 1 and tracking["ids"]:
+            if on_progress is not None:
+                on_progress(dict(tracking))
+            return list(tracking["ids"])
+
+    def _notify() -> None:
+        if tracking is None:
+            return
+        tracking["ids"] = [rich_id] if rich_id else []
+        if on_progress is not None:
+            on_progress(dict(tracking))
+
+    rich_id: int | None = None
+    result = await call_telegram(
+        lambda: send_rich_message(
+            bot,
+            chat_id,
+            plan.rich_payload or {},
+            reply_markup=reply_markup,
+        )
+    )
+    # Нормализация результата (ТЗ §7.3): Message или int — оба принимаются;
+    # без достоверного положительного message_id операция НЕ подтверждена.
+    rich_id = getattr(result, "message_id", None)
+    if rich_id is None and isinstance(result, int):
+        rich_id = result
+    if not isinstance(rich_id, int) or rich_id <= 0:
+        raise AnnouncementRichDeliveryError(
+            "Telegram не вернул message_id для Rich Message."
+        )
+    if tracking is not None:
+        tracking["step"] = 1
+        _notify()
+    return [rich_id]

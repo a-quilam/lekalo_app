@@ -85,8 +85,15 @@ announcement_instances = Table(
     Column("generation", Integer, nullable=False),
     Column("status", Text, nullable=False),
     Column("fingerprint", Text, nullable=True),
+    Column("delivery_format", Text, nullable=True),
     Column("created_at", DateTime, nullable=False),
 )
+
+# Фактический формат доставки экземпляра (миграция v4, §11.2 ТЗ).
+# NULL — исторические записи: формат достоверно неизвестен, при следующей
+# синхронизации безопасно пересоздать/заменить по актуальному плану.
+DELIVERY_FORMAT_UNKNOWN = "unknown"
+ALLOWED_DELIVERY_FORMATS = ("text", "photo", "album", "rich")
 
 
 @dataclass(frozen=True)
@@ -101,6 +108,7 @@ class AnnouncementInstance:
     generation: int
     status: str
     fingerprint: str | None
+    delivery_format: str | None
     created_at: datetime
 
     @property
@@ -149,6 +157,24 @@ def _validated_fingerprint(value: object) -> str | None:
     return value.strip()
 
 
+def _validated_delivery_format(value: object) -> str | None:
+    """
+    Формат доставки экземпляра: None (неизвестно) или один из разрешённых.
+
+    "unknown" — легитимное значение: миграция не придумывает формат старых
+    записей, а синхронизация живого блока пересоздаёт его по новому плану.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise AnnouncementValueError("Формат доставки экземпляра некорректен.")
+    if value == DELIVERY_FORMAT_UNKNOWN or value in ALLOWED_DELIVERY_FORMATS:
+        return value
+    raise AnnouncementValueError(
+        "Формат доставки экземпляра не входит в число допустимых."
+    )
+
+
 def _message_ids_from_json(raw: str | None) -> tuple[int, ...]:
     """
     Читает адреса сообщений; битое значение — явная ошибка, а не «пусто».
@@ -183,6 +209,7 @@ def _view(row: Any) -> AnnouncementInstance:
         generation=int(row.generation),
         status=str(row.status),
         fingerprint=row.fingerprint,
+        delivery_format=_validated_delivery_format(row.delivery_format),
         created_at=row.created_at,
     )
 
@@ -276,6 +303,7 @@ def register_instance(
     message_ids: Sequence[object],
     panel_message_id: int | None = None,
     fingerprint: str | None = None,
+    delivery_format: str | None = None,
 ) -> AnnouncementInstance:
     """
     Регистрирует новый активный экземпляр после подтверждённой отправки.
@@ -284,6 +312,10 @@ def register_instance(
     индекс схемы не допускает двух `active`, а прежние кнопки должны
     перестать работать. Всё — одна транзакция; при сбое не остаётся ни
     архива без нового экземпляра, ни двух действующих.
+
+    `delivery_format` — фактический формат доставки ("text"/"photo"/
+    "album"/"rich", §11.2 ТЗ); None — формат неизвестен (старые вызовы,
+    до миграции вызывающего слоя формат уточняет синхронизация).
     """
     checked_draft = _validated_id(draft_id, field_name="draft_id")
     checked_chat = _validated_id(chat_id, field_name="chat_id")
@@ -292,6 +324,7 @@ def register_instance(
         panel_message_id, field_name="panel_message_id"
     )
     checked_fingerprint = _validated_fingerprint(fingerprint)
+    checked_format = _validated_delivery_format(delivery_format)
     try:
         _require_draft(session, checked_draft)
         _archive_active(session, checked_draft)
@@ -305,6 +338,7 @@ def register_instance(
                 generation=_next_generation(session, checked_draft),
                 status=STATUS_ACTIVE,
                 fingerprint=checked_fingerprint,
+                delivery_format=checked_format,
                 created_at=utcnow(),
             )
             .returning(announcement_instances.c.id)
@@ -359,6 +393,7 @@ def replace_instance(
     new_message_ids: Sequence[object],
     new_panel_message_id: int | None = None,
     fingerprint: str | None = None,
+    delivery_format: str | None = None,
 ) -> AnnouncementInstance:
     """
     Атомарная замена активного экземпляра (смена структуры медиа, §28).
@@ -367,6 +402,9 @@ def replace_instance(
     транзакции. После вызова на черновике ровно один `active`. Чат, как и
     черновик, наследуются от старого экземпляра: замена происходит в том же
     чате, где было управление.
+
+    `delivery_format` — фактический формат нового экземпляра; None —
+    наследуется от прежнего (замена без смены формата).
     """
     previous = get_instance(session, _validated_id(old_id, field_name="instance_id"))
     if previous is None:
@@ -380,6 +418,9 @@ def replace_instance(
         new_panel_message_id, field_name="panel_message_id"
     )
     checked_fingerprint = _validated_fingerprint(fingerprint)
+    checked_format = _validated_delivery_format(
+        delivery_format if delivery_format is not None else previous.delivery_format
+    )
     try:
         session.execute(
             update(announcement_instances)
@@ -403,6 +444,7 @@ def replace_instance(
                     if checked_fingerprint is not None
                     else previous.fingerprint
                 ),
+                delivery_format=checked_format,
                 created_at=utcnow(),
             )
             .returning(announcement_instances.c.id)

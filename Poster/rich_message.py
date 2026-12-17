@@ -81,6 +81,7 @@ logger = logging.getLogger(__name__)
 # Имя метода Bot API. Отдельная константа: единая точка правки и удобный
 # поиск места, где приложение вообще ходит мимо PTB.
 SEND_RICH_MESSAGE_ENDPOINT = "sendRichMessage"
+EDIT_MESSAGE_TEXT_ENDPOINT = "editMessageText"
 
 # Максимальная вложенность раскрываемых блоков. Справке хватает одного
 # уровня, ограничение защищает от случайной рекурсивной структуры и от
@@ -421,6 +422,27 @@ class InputRichBlockSlideshow:
         return payload
 
 
+# —— медиа-ссылки Rich HTML (Bot API 10.2+) ———————————————————————————
+
+
+@dataclass(frozen=True)
+class InputRichMessageMedia:
+    """
+    Элемент `media` у `InputRichMessage` (Bot API 10.2 от 14.07.2026).
+
+    Связывает внутренний идентификатор ссылки из Rich HTML
+    (`<img src="tg://photo?id=N"/>`) с фактическим медиа. `id` —
+    1–64 символа из `A-Z a-z 0-9 _ -` (официальная схема);
+    `media` — штатный `telegram.InputMediaPhoto` (file_id или `InputFile`).
+    """
+
+    id: str
+    media: InputMediaPhoto
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "media": self.media.to_dict()}
+
+
 RichBlock = (
     InputRichBlockSectionHeading
     | InputRichBlockParagraph
@@ -462,16 +484,24 @@ class InputRichMessage:
     markdown: str | None = None
     html: str | None = None
     blocks: Sequence[RichBlock] | None = None
+    media: Sequence[InputRichMessageMedia] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Словарь для Bot API; невалидная структура — `RichMessageError`."""
         validate_rich_message(self)
+        payload: dict[str, Any]
         if self.markdown is not None:
-            return {"markdown": self.markdown}
-        if self.html is not None:
-            return {"html": self.html}
-        assert self.blocks is not None  # проверено validate_rich_message
-        return {"blocks": [block_to_dict(block) for block in self.blocks]}
+            payload = {"markdown": self.markdown}
+        elif self.html is not None:
+            payload = {"html": self.html}
+        else:
+            assert self.blocks is not None  # проверено validate_rich_message
+            payload = {"blocks": [block_to_dict(block) for block in self.blocks]}
+        if self.media is not None:
+            # Медиа-ссылки несовместимы с blocks: ссылки tg://photo?id=
+            # существуют только в html/markdown (проверяет валидатор).
+            payload["media"] = [item.to_dict() for item in self.media]
+        return payload
 
 
 def block_to_dict(block: RichBlock, depth: int = 0) -> dict[str, Any]:
@@ -564,18 +594,19 @@ def validate_rich_message(message: InputRichMessage | Mapping[str, Any]) -> None
             )
         if ways[0] in ("markdown", "html"):
             _require_text(message[ways[0]], f"InputRichMessage.{ways[0]}")
-            return
-        blocks = message["blocks"]
-        if isinstance(blocks, (str, bytes)) or not isinstance(blocks, Sequence):
-            raise RichMessageError("InputRichMessage.blocks: ожидается список блоков.")
-        if not blocks:
-            raise RichMessageError("InputRichMessage.blocks: список блоков пуст.")
-        # Готовый словарь Bot API мог прийти от вызывающего кода/теста:
-        # блоки в нём уже сериализованы, их внутренние поля проверяет
-        # сервер. Структурную проверку проходит только наш dataclass.
-        for block in blocks:
-            if isinstance(block, BLOCK_TYPES):
-                _validate_block(block, depth=0)
+        else:
+            blocks = message["blocks"]
+            if isinstance(blocks, (str, bytes)) or not isinstance(blocks, Sequence):
+                raise RichMessageError("InputRichMessage.blocks: ожидается список блоков.")
+            if not blocks:
+                raise RichMessageError("InputRichMessage.blocks: список блоков пуст.")
+            # Готовый словарь Bot API мог прийти от вызывающего кода/теста:
+            # блоки в нём уже сериализованы, их внутренние поля проверяет
+            # сервер. Структурную проверку проходит только наш dataclass.
+            for block in blocks:
+                if isinstance(block, BLOCK_TYPES):
+                    _validate_block(block, depth=0)
+        _validate_media_field(message.get("media"), ways[0])
         return
     if not isinstance(message, InputRichMessage):
         raise RichMessageError(
@@ -602,6 +633,71 @@ def validate_rich_message(message: InputRichMessage | Mapping[str, Any]) -> None
         _require_text(message.html, "InputRichMessage.html")
     else:
         _validate_blocks(message.blocks, depth=0)
+    _validate_media_field(message.media, ways[0])
+
+
+def _validate_media_field(media: Any, way: str) -> None:
+    """
+    Проверяет поле `media` у `InputRichMessage` (Bot API 10.2+).
+
+    Медиа-ссылки `tg://photo?id=…` живут только в html/markdown: блоки
+    `blocks` несут медиа явно (`InputRichBlockPhoto`), поэтому `media`
+    вместе с ними неоднозначно и запрещено. id — 1–64 символа
+    `A-Z a-z 0-9 _ -`, дубликаты запрещены официальной схемой.
+    """
+    if media is None:
+        return
+    if way == "blocks":
+        raise RichMessageError(
+            "InputRichMessage.media: медиа-ссылки несовместимы с blocks — "
+            "там медиа задаётся блоками напрямую."
+        )
+    if isinstance(media, (str, bytes)) or not isinstance(media, Sequence):
+        raise RichMessageError("InputRichMessage.media: ожидается список элементов.")
+    if not media:
+        raise RichMessageError("InputRichMessage.media: список пуст (используйте None).")
+    seen: set[str] = set()
+    for item in media:
+        if isinstance(item, InputRichMessageMedia):
+            media_id = item.id
+            media_obj = item.media
+        elif isinstance(item, Mapping):
+            media_id = item.get("id")
+            media_obj = item.get("media")
+        else:
+            raise RichMessageError(
+                "InputRichMessage.media: ожидается InputRichMessageMedia "
+                f"или словарь Bot API, получено {type(item).__name__}."
+            )
+        if (
+            not isinstance(media_id, str)
+            or not 1 <= len(media_id) <= 64
+            or not all(ch.isalnum() and ch.isascii() or ch in "_-" for ch in media_id)
+        ):
+            raise RichMessageError(
+                "InputRichMessage.media.id: ожидается строка 1–64 символа "
+                "из латиницы, цифр, '_' и '-'."
+            )
+        if media_id in seen:
+            raise RichMessageError(
+                f"InputRichMessage.media: дубликат id {media_id!r}."
+            )
+        seen.add(media_id)
+        if isinstance(media_obj, InputMediaPhoto):
+            continue  # живой объект dataclass-формы
+        if isinstance(media_obj, Mapping):
+            # Сериализованная форма Bot API (как в payload конвертера):
+            # {"type": "photo", "media": file_id | attach://…}.
+            if media_obj.get("type") != "photo" or not media_obj.get("media"):
+                raise RichMessageError(
+                    'InputRichMessage.media.media: ожидается фото — '
+                    '{"type": "photo", "media": file_id} (или InputMediaPhoto).'
+                )
+            continue
+        raise RichMessageError(
+            "InputRichMessage.media.media: ожидается InputMediaPhoto "
+            "(анонсы несут только фотографии)."
+        )
 
 
 def _validate_blocks(
@@ -957,4 +1053,67 @@ async def send_rich_message(
     )
     message = _message_from_result(bot, result)
     logger.info("Rich Message отправлено (chat_id=%s).", chat_id)
+    return message
+
+
+async def edit_rich_message(
+    bot: Any,
+    chat_id: int | str,
+    message_id: int,
+    rich_message: InputRichMessage | Mapping[str, Any],
+    reply_markup: Any = None,
+) -> Message | int:
+    """
+    Редактирует существующий Rich Message методом `editMessageText`.
+
+    Официальный путь правки Rich Message (Bot API): `editMessageText`
+    с параметром `rich_message` вместо `text`. Обычный `text` не передаётся
+    никогда — Telegram отклонил бы такой запрос для Rich Message.
+
+    Обрабатывает штатные исходы, как `send_rich_message`, плюс
+    «message is not modified»: повторная правка тем же содержимым —
+    не ошибка (та же конвенция, что `utils/screen.py`), возвращает
+    исходный `message_id`.
+
+    Возвращает `telegram.Message` либо `message_id` (int), как
+    `send_rich_message`; при «not modified» — входной `message_id`.
+    """
+    payload = (
+        rich_message.to_dict()
+        if isinstance(rich_message, InputRichMessage)
+        else dict(rich_message)
+    )
+    # Проверка ДО сети — тот же принцип, что в send_rich_message.
+    validate_rich_message(payload)
+
+    media_files: list[tuple[str, InputFile]] = []
+    payload = _hoist_input_files(payload, media_files)
+
+    api_kwargs: dict[str, Any] = {
+        "chat_id": chat_id,
+        "message_id": int(message_id),
+        "rich_message": payload,
+    }
+    for name, input_file in media_files:
+        api_kwargs[name] = input_file
+    if reply_markup is not None:
+        api_kwargs["reply_markup"] = reply_markup
+
+    do_api_request = getattr(bot, "do_api_request", None)
+    if not callable(do_api_request):
+        raise TelegramError(
+            "Текущий клиент бота не поддерживает произвольные эндпоинты Bot API "
+            "(нужен python-telegram-bot >= 20.8)."
+        )
+
+    result = await do_api_request(
+        EDIT_MESSAGE_TEXT_ENDPOINT,
+        api_kwargs=api_kwargs,
+        return_type=Message,
+    )
+    # editMessageText отвечает Message при успехе и True при «not modified».
+    if isinstance(result, bool):
+        return message_id
+    message = _message_from_result(bot, result)
+    logger.info("Rich Message отредактировано (chat_id=%s, message_id=%s).", chat_id, message_id)
     return message

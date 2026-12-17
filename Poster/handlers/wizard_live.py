@@ -36,8 +36,16 @@ from typing import TYPE_CHECKING
 
 from telegram.error import TelegramError
 
+from announcement_format import (
+    AnnouncementFormat,
+    AnnouncementRichLimitError,
+    build_delivery_plan,
+    rich_capacity_refusal,
+)
 from announcement_store import (
+    ALLOWED_DELIVERY_FORMATS,
     AnnouncementError,
+    AnnouncementStageError,
     build_announcement_render_payload,
     set_announcement_live_message_ids,
 )
@@ -49,6 +57,8 @@ from delivery import (
     media_batches,
     send_announcement_post,
 )
+from rich_message import edit_rich_message
+from models import AnnouncementDraft
 from template_compiler import render_announcement
 from utils.parsers import app_today
 
@@ -58,12 +68,19 @@ if TYPE_CHECKING:  # pragma: no cover — только для типов, без
 logger = logging.getLogger(__name__)
 
 # Где в `user_data` лежит служебное состояние живого блока: отпечаток уже
-# показанной версии, фактический состав его фото и прогресс частичной
-# отправки. В БД этого нет (схема не меняется): после рестарта блок считается
-# актуальным, если количество его сообщений совпадает с ожидаемым числом
-# message_id (состав фото тогда неизвестен — см. `shown_file_ids`).
+# показанной версии, фактический состав его фото, формат сообщения и
+# прогресс частичной отправки. В БД того же не было (схема не менялась):
+# после рестарта блок считался актуальным по количеству message_id, состав
+# фото оставался неизвестным. Теперь формат, состав и отпечаток дублируются
+# в БД (`live_message_format`/`live_photos_json`/`live_fingerprint`, миграция
+# v4): после рестарта состав известен достоверно, а «додумывание» по счётчику
+# отключено.
 LIVE_STATE_KEY = "announcement_live_state"
 LIVE_PROGRESS_KEY = "announcement_live_progress"
+
+# Ключ notification-флага (ТЗ §13): уведомление о переходе в Rich Message
+# показывается один раз на черновик, при обратном переходе снимается.
+RICH_NOTICE_KEY = "announcement_rich_notice_draft_id"
 
 
 @dataclass(frozen=True)
@@ -83,6 +100,11 @@ class LiveBlock:
     # числе сообщений набор `file_id` мог измениться. `None` — состав
     # неизвестен (например, блок восстановлен из БД после рестарта).
     file_ids: tuple[str, ...] | None = None
+    # Формат фактически показанного сообщения (ТЗ §11.1): TEXT/PHOTO/ALBUM/
+    # RICH. None — формат неизвестен (блок восстановлен из БД после
+    # рестарта старой версии): тогда правка на месте не выполняется, блок
+    # пересобирается по актуальному плану.
+    format: AnnouncementFormat | None = None
 
     @property
     def has_media(self) -> bool:
@@ -161,6 +183,9 @@ def remember_live_state(user_data: dict, *, draft_id: int, block: LiveBlock) -> 
         # число сообщений, и по одному `photo_count` финал не отличил бы
         # «F-1» от «F-1 + F-2». None — состав показанного блока неизвестен.
         "file_ids": (None if block.file_ids is None else list(block.file_ids)),
+        # Формат показанного сообщения (ТЗ §11.1): с ним после рестарта
+        # решается «править на месте или пересобрать» без переинтерпретации.
+        "format": block.format.value if block.format is not None else None,
     }
 
 
@@ -209,6 +234,87 @@ def shown_file_ids(
     return tuple(str(item) for item in stored)
 
 
+def _notify_rich_transition(
+    user_data: dict | None, new_format: AnnouncementFormat, *, was_regular: bool
+) -> None:
+    """
+    Отмечает переход обычного формата → Rich Message (ТЗ §13).
+
+    Уведомление показывает вызывающий слой (служба interface), когда в
+    ответе есть активность; здесь только переключается флаг: он ставится
+    при реальном переходе из известного обычного формата в RICH и снимается
+    при возврате в обычный формат, поэтому повторные правки уже расширенного
+    анонса не уведомляют, а новый переход из обычного формата может
+    уведомить снова.
+    """
+    if user_data is None:
+        return
+    if new_format is AnnouncementFormat.RICH and was_regular:
+        user_data[RICH_NOTICE_KEY] = True
+    elif new_format is not AnnouncementFormat.RICH:
+        user_data.pop(RICH_NOTICE_KEY, None)
+
+
+def shown_live_format(
+    user_data: dict | None, *, draft_id: int, message_ids: tuple[int, ...]
+) -> AnnouncementFormat | None:
+    """
+    Формат сообщения, реально показанного в блоке (None — неизвестен).
+
+    Источники достоверного формата: состояние сессии (`LIVE_STATE_KEY`) и БД
+    (`live_message_format`, миграция v4). Unknown-формат никогда не
+    «додумывается» по числу message_id (ТЗ §11.1): правка на месте для
+    неизвестного формата не выполняется, блок пересобирается по плану.
+    """
+    if user_data is not None:
+        state = live_state(user_data)
+        if (
+            int(state.get("draft_id") or 0) == int(draft_id)
+            and tuple(int(item) for item in state.get("ids") or ()) == tuple(message_ids)
+        ):
+            stored = state.get("format")
+            if isinstance(stored, str) and stored in ALLOWED_DELIVERY_FORMATS:
+                return AnnouncementFormat(stored)
+            if stored is None:
+                return None
+    # БД: формат пишется тем же UPDATE, что и адреса, поэтому совпадение
+    # адресов делает формат достоверным.
+    factory_format = _persisted_live_format(
+        draft_id=draft_id, message_ids=message_ids
+    )
+    return factory_format
+
+
+def _persisted_live_format(
+    *, draft_id: int, message_ids: tuple[int, ...], session_factory=None
+) -> AnnouncementFormat | None:
+    """
+    Читает формат живого блока из БД; None — неизвестен.
+
+    Прямой запрос строки черновика (без actor-механики store): формат
+    читается для той же записи, адреса которой совпадают, поэтому
+    достоверен (пишется тем же UPDATE, что и адреса).
+    """
+    from announcement_store import _live_ids_from_json
+
+    factory = session_factory or SessionLocal
+    try:
+        with factory() as session:
+            row = session.get(AnnouncementDraft, draft_id)
+    except Exception:  # noqa: BLE001 — отсутствие доступа не ломает синхронизацию
+        return None
+    if row is None:
+        return None
+    if tuple(_live_ids_from_json(row.live_message_ids_json)) != tuple(message_ids):
+        return None
+    if not row.live_message_format:
+        return None
+    try:
+        return AnnouncementFormat(row.live_message_format)
+    except ValueError:
+        return None
+
+
 def _persist_ids(
     *,
     telegram_user_id: int,
@@ -216,9 +322,13 @@ def _persist_ids(
     message_ids: tuple[int, ...],
     revision: int | None,
     session_factory=None,
+    live_format: AnnouncementFormat | None = None,
+    live_photos: tuple[str, ...] | None = None,
+    live_fingerprint: str | None = None,
 ) -> tuple[int, ...]:
     """
-    Пишет подтверждённые адреса в БД.
+    Пишет подтверждённые адреса в БД вместе с метаданными показанного блока
+    (формат, состав фото, отпечаток) ОДНИМ UPDATE (ТЗ §11.1).
 
     Сбой записи не отменяет уже показанный пользователю блок: он остаётся
     в чате, а следующий ответ попробует сохранить адреса снова. Возвращается
@@ -233,6 +343,11 @@ def _persist_ids(
                 draft_id=draft_id,
                 message_ids=message_ids,
                 expected_revision=revision,
+                live_message_format=(
+                    live_format.value if live_format is not None else None
+                ),
+                live_photos=list(live_photos) if live_photos is not None else None,
+                live_fingerprint=live_fingerprint,
             )
     except AnnouncementError as exc:
         logger.info("Не удалось сохранить адреса живого блока #%s: %s", draft_id, exc)
@@ -352,19 +467,36 @@ async def sync_live_block(
             has_photos=has_photos,
             session_factory=session_factory,
         )
+    # ТЗ §2.1: формат — технический производный содержимого. Строим единый
+    # план доставки; превышение 4096/1024 — не отказ, а переход в RICH.
+    try:
+        plan = build_delivery_plan(text, file_ids)
+    except AnnouncementRichLimitError:
+        raise AnnouncementStageError(rich_capacity_refusal(None)) from None
     fingerprint = delivery_fingerprint(text, file_ids)
-    expected_ids = expected_message_ids(len(file_ids))
     ids = tuple(known_ids)
-    can_edit = bool(ids) and not force_recreate and len(ids) == expected_ids
-    # Состав, который реально показан в блоке (None — неизвестен, например
-    # после рестарта: состояние в `user_data` потеряно).
+    can_edit = bool(ids) and not force_recreate
+    shown_format = shown_live_format(user_data, draft_id=draft_id, message_ids=ids)
     shown = (
         shown_file_ids(user_data, draft_id=draft_id, message_ids=ids)
         if can_edit
         else None
     )
 
-    if can_edit and shown is not None and shown != file_ids:
+    # Правка на месте — только при доказанной поддержке: формат показанного
+    # блока известен и совпадает с новым планом (ТЗ §8.1/§8.2). Unknown-формат
+    # (старая запись, рестарт) всегда пересобирается по актуальному плану.
+    can_edit = can_edit and shown_format is plan.format
+    if (
+        can_edit
+        and plan.format in (AnnouncementFormat.PHOTO, AnnouncementFormat.ALBUM)
+        and shown is None
+    ):
+        # Состав показанных фото неизвестен (рестарт): правка подписи могла
+        # бы оставить в чате чужие снимки (дефект U2b). Пересобираем блок
+        # по актуальному плану (ТЗ §11.4).
+        can_edit = False
+    if can_edit and shown is not None and shown != file_ids and plan.format is not AnnouncementFormat.RICH:
         # Та же пара «число сообщений / число фото», но другой набор снимков:
         # правка подписи оставила бы старые снимки в чате. Пересобираем блок.
         logger.info(
@@ -373,7 +505,8 @@ async def sync_live_block(
             len(shown),
             len(file_ids),
         )
-    elif can_edit:
+        can_edit = False
+    if can_edit and plan.format is not AnnouncementFormat.RICH:
         if not file_ids:
             if await _edit_text_block(bot, chat_id, ids, text):
                 return LiveBlock(
@@ -382,6 +515,7 @@ async def sync_live_block(
                     fingerprint=fingerprint,
                     photo_count=0,
                     file_ids=(),
+                    format=AnnouncementFormat.TEXT,
                 )
         elif await _edit_caption(bot, chat_id, caption_message_id(ids), text):
             # Подпись правится и пустой: у сообщения с фото это «уже
@@ -401,8 +535,50 @@ async def sync_live_block(
                     if shown is not None
                     else None
                 ),
+                format=plan.format,
+            )
+    elif can_edit and plan.format is AnnouncementFormat.RICH:
+        # Rich → Rich: правка существующего Rich Message на месте через
+        # `editMessageText` с `rich_message` (ТЗ §8.1); message_id сохраняется.
+        rich_payload = plan.rich_payload or {}
+        try:
+            await edit_rich_message(
+                bot, chat_id, ids[0], rich_payload
+            )
+            return LiveBlock(
+                message_ids=ids,
+                text=text,
+                fingerprint=fingerprint,
+                photo_count=len(file_ids),
+                file_ids=file_ids,
+                format=AnnouncementFormat.RICH,
+            )
+        except TelegramError as exc:
+            # «message is not modified» — не ошибка: то же содержимое.
+            if "not modified" in str(exc).lower():
+                return LiveBlock(
+                    message_ids=ids,
+                    text=text,
+                    fingerprint=fingerprint,
+                    photo_count=len(file_ids),
+                    file_ids=file_ids,
+                    format=AnnouncementFormat.RICH,
+                )
+            logger.info(
+                "Правка Rich Message #%s не удалась (%s) — пересобираю блок.",
+                draft_id,
+                exc,
             )
 
+    # Уведомление §13 — только при РЕАЛЬНОМ переходе обычный → Rich: если
+    # прежний формат был обычным (и известен), а новый план — RICH. Первый
+    # показ (shown_format is None) и Rich → Rich не уведомляют; возврат в
+    # обычный формат снимает флаг.
+    _notify_rich_transition(
+        user_data, plan.format, was_regular=(
+            shown_format is not None and shown_format is not AnnouncementFormat.RICH
+        )
+    )
     progress: dict | None = None
     if user_data is not None:
         stored = user_data.get(LIVE_PROGRESS_KEY)
@@ -445,6 +621,8 @@ async def sync_live_block(
             replaced=len(ids),
             photo_count=len(shown) if shown is not None else 0,
             file_ids=shown,
+            # Формат не подтверждён: остаётся прежним (если был известен).
+            format=shown_format,
         )
     stored_ids = _persist_ids(
         telegram_user_id=telegram_user_id,
@@ -452,6 +630,9 @@ async def sync_live_block(
         message_ids=new_ids,
         revision=revision,
         session_factory=session_factory,
+        live_format=plan.format,
+        live_photos=file_ids,
+        live_fingerprint=fingerprint,
     )
     replaced = [old for old in ids if old not in stored_ids]
     if replaced:
@@ -465,4 +646,5 @@ async def sync_live_block(
         photo_count=len(file_ids),
         fingerprint=fingerprint,
         file_ids=file_ids,
+        format=plan.format,
     )

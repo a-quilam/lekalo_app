@@ -8458,9 +8458,14 @@ async def _ensure_delivered_instance(
     photos: Sequence[str],
     *,
     fingerprint: str | None = None,
+    format: str | None = None,
 ) -> object | None:
     """
     Регистрирует активный экземпляр доставленного анонса и его управление.
+
+    `format` — фактический формат доставки ("text"/"photo"/"album"/"rich",
+    ТЗ §11.2); None — формат неизвестен (исторические вызовы: предикат
+    панели тогда действует по числу фото, как раньше).
 
     Экземпляр создаётся ПОСЛЕ подтверждённой доставки контента (§24): только
     тогда известны `message_id`, а `register_instance` сам архивирует прежний
@@ -8484,6 +8489,7 @@ async def _ensure_delivered_instance(
                     chat_id,
                     checked_ids,
                     fingerprint=fingerprint,
+                    delivery_format=format,
                 )
                 fresh = True
             elif tuple(current.message_ids) != tuple(checked_ids):
@@ -8495,6 +8501,7 @@ async def _ensure_delivered_instance(
                     current.id,
                     checked_ids,
                     fingerprint=fingerprint,
+                    delivery_format=format,
                 )
                 fresh = True
                 previous = current
@@ -8518,7 +8525,7 @@ async def _ensure_delivered_instance(
     # предикату, что и экраны редактора. Ошибка чтения скрывает кнопку:
     # пустой экран доп. полей хуже её отсутствия.
     show_extras = _draft_extras_available(draft_id)
-    if delivery.needs_control_panel(photos_count):
+    if delivery.needs_control_panel(photos_count, format):
         # Панель — отдельная операция строго после контента (§22). Уже
         # отправленную панель повтор не дублирует.
         if instance.has_panel:

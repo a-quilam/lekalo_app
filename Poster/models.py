@@ -1533,6 +1533,18 @@ class AnnouncementDraft(Base):
     # Адреса всех сообщений живого медиаблока (альбом — несколько сообщений).
     # JSON-массив; NULL/[] = живого блока нет.
     live_message_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Фактический формат живого блока ("text"/"photo"/"album"/"rich",
+    # migration v4). NULL/'' — формат неизвестен (старые записи): при
+    # следующей синхронизации блок пересоздаётся по актуальному плану.
+    live_message_format: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Упорядоченный состав фото показанного живого блока (JSON-массив
+    # file_id, migration v4). NULL — состав неизвестен (старые записи,
+    # частичная отправка): после рестарта состав не «додумывается» по
+    # счётчику, блок пересоздаётся по актуальному плану доставки.
+    live_photos_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Отпечаток показанного содержимого живого блока (migration v4): по
+    # нему после рестарта отличают актуальную версию от устаревшей.
+    live_fingerprint: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, nullable=False
     )

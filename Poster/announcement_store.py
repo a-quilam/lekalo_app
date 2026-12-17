@@ -32,6 +32,13 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from announcement_format import (
+    AnnouncementPhotoLimitError,
+    AnnouncementRichLimitError,
+    build_delivery_plan,
+    rich_capacity_refusal,
+)
+from announcement_instances import ALLOWED_DELIVERY_FORMATS
 from announcement_wizard import (
     AnnouncementActorError,
     AnnouncementBrickError,
@@ -65,7 +72,7 @@ from brick_types import (
     BrickValueStatus,
     validate_brick_value,
 )
-from delivery import EMPTY_CAPTION_TEXT
+from delivery import ANNOUNCEMENT_PHOTO_LIMIT, EMPTY_CAPTION_TEXT
 from models import (
     AnnouncementDraft,
     AnnouncementExtra,
@@ -79,7 +86,6 @@ from place_brick_store import place_brick_description_map
 from place_store import get_place_details, get_place_name
 from template_compiler import (
     PLACEHOLDER_TEXT,
-    check_announcement_length,
     render_announcement,
     render_template,
 )
@@ -198,6 +204,16 @@ class AnnouncementDraftDetails:
     extras: tuple[AnnouncementExtraDetails, ...] = field(default_factory=tuple)
     # Адреса всех сообщений живого медиаблока (альбом — несколько ID).
     live_message_ids: tuple[int, ...] = field(default_factory=tuple)
+    # Фактический формат показанного живого блока (ТЗ §11.1): NULL —
+    # формат неизвестен (исторические записи), пересоздаётся при
+    # следующей синхронизации живого блока.
+    live_message_format: str | None = None
+    # Упорядоченный состав фото показанного блока (ТЗ §11.1): None — состав
+    # неизвестен (старые записи, частичная отправка); после рестарта берётся
+    # из БД вместо «додумывания» по счётчику сообщений.
+    live_photos: tuple[str, ...] | None = None
+    # Отпечаток показанного содержимого живого блока (ТЗ §11.1).
+    live_fingerprint: str | None = None
     # Отдельная коллекция вложений анонса. Фото не являются кирпичиками
     # и не участвуют в шаблонном тексте.
     photos: tuple[str, ...] = field(default_factory=tuple)
@@ -327,6 +343,24 @@ class AnnouncementPublication:
         if isinstance(value, bool) or not isinstance(value, int):
             return 0
         return max(0, value)
+
+    @property
+    def delivery_format(self) -> str | None:
+        """
+        Формат доставки из замороженного прогресса (ТЗ §11.3).
+
+        None — формат достоверно неизвестен: публикация начата до
+        миграции v4. Вызывающий слой не переинтерпретирует её
+        подтверждённые message_id по новому плану.
+        """
+        value = self.progress.get("format")
+        if value is None:
+            return None
+        if not isinstance(value, str) or value not in ALLOWED_DELIVERY_FORMATS:
+            raise AnnouncementSnapshotError(
+                "Формат доставки в прогрессе публикации повреждён."
+            )
+        return value
 
 
 @dataclass(frozen=True)
@@ -763,6 +797,39 @@ def _live_ids_from_json(raw: str | None) -> tuple[int, ...]:
     return tuple(result)
 
 
+def _validated_live_message_format(value: str | None) -> str | None:
+    """Формат живого блока из БД: NULL/'' — неизвестен (ТЗ §11.1, §11.4)."""
+    if not value:
+        return None
+    if value not in ALLOWED_DELIVERY_FORMATS:
+        raise AnnouncementSnapshotError("Формат живого блока повреждён.")
+    return value
+
+
+def _live_photos_from_json(raw: str | None) -> tuple[str, ...] | None:
+    """
+    Состав фото живого блока из БД: None — состав неизвестен (ТЗ §11.4).
+
+    Терпимо к отсутствию/битому JSON: неизвестный состав честнее ложного.
+    Битый список не «додумывается»: один нестроковый элемент делает весь
+    состав неизвестным — после рестарта блок пересоздаётся по плану.
+    """
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, list):
+        return None
+    photos: list[str] = []
+    for item in parsed:
+        if not isinstance(item, str) or not item:
+            return None
+        photos.append(item)
+    return tuple(photos)
+
+
 def _draft_details(
     session: Session,
     actor: User,
@@ -804,6 +871,9 @@ def _draft_details(
         values=tuple(_decode_value(value) for value in value_rows),
         extras=_extra_details(session, extra_rows),
         live_message_ids=_live_ids_from_json(row.live_message_ids_json),
+        live_message_format=_validated_live_message_format(row.live_message_format),
+        live_photos=_live_photos_from_json(row.live_photos_json),
+        live_fingerprint=row.live_fingerprint,
         photos=_photo_ids_from_json(row.photos, field_name="photos"),
         publication_status=publication_status,
         publication_text=row.publication_text,
@@ -2175,6 +2245,9 @@ def set_announcement_live_message_ids(
     draft_id: int,
     message_ids: Sequence[int],
     expected_revision: int | None = None,
+    live_message_format: str | None = None,
+    live_photos: Sequence[str] | None = None,
+    live_fingerprint: str | None = None,
 ) -> AnnouncementDraftDetails:
     """
     Сохраняет упорядоченные адреса сообщений живого верхнего блока.
@@ -2187,10 +2260,33 @@ def set_announcement_live_message_ids(
     чужую/устаревшую сессию, но сам revision не меняется. Список пишется
     после подтверждённой отправки, поэтому при сбое Telegram остаётся
     прошлая версия. Дубли и неположительные ID отклоняются, `[]` очищает.
+
+    `live_message_format` — фактический формат показанного блока (ТЗ §11.1),
+    `live_photos` — упорядоченный состав показанных фото, `live_fingerprint`
+    — отпечаток показанного содержимого. ВСЁ пишется ОДНИМ UPDATE вместе с
+    адресами, чтобы новый message_id никогда не оказался сохранённым с
+    метаданными предыдущего сообщения. None означает «неизвестно»: после
+    рестарта такой блок безопасно пересоздаётся по актуальному плану
+    доставки, состав и отпечаток не «додумываются».
     """
     actor = _require_actor(session, actor_telegram_user_id)
     row = _load_owned_draft(session, actor, draft_id)
     _expected_revision(row, expected_revision)
+    if live_message_format is not None and (
+        live_message_format not in ALLOWED_DELIVERY_FORMATS
+    ):
+        raise AnnouncementError(
+            "Формат живого блока должен быть допустимым форматом доставки."
+        )
+    checked_photos: list[str] = []
+    for item in live_photos or ():
+        checked_photos.append(_validated_photo_id(item))
+    if live_fingerprint is not None:
+        live_fingerprint = live_fingerprint.strip()
+        if not live_fingerprint:
+            raise AnnouncementValueError(
+                "Отпечаток живого блока не может быть пустым."
+            )
     cleaned: list[int] = []
     for message_id in message_ids:
         if not _valid_positive_id(message_id):
@@ -2206,6 +2302,17 @@ def set_announcement_live_message_ids(
         .values(
             live_message_ids_json=(
                 json.dumps(cleaned, ensure_ascii=False) if cleaned else None
+            ),
+            live_message_format=(
+                live_message_format if cleaned else None
+            ),
+            live_photos_json=(
+                json.dumps(checked_photos, ensure_ascii=False)
+                if cleaned and checked_photos
+                else None
+            ),
+            live_fingerprint=(
+                live_fingerprint if cleaned and live_fingerprint else None
             ),
             updated_at=utcnow(),
         )
@@ -2403,15 +2510,19 @@ def begin_announcement_publication(
         raise AnnouncementStageError(f"Анонс не готов к выдаче: {reason}")
     now = utcnow()
     photos = preview.draft.photos
-    # S4 §5.1: перед заморозкой payload проверяется видимый размер — без
-    # фото 4096, с фото 1024. Превышение не «лечится» автосокращением:
-    # вызывающий слой показывает проблемный экран, данные остаются в БД.
-    length = check_announcement_length(preview.html, has_photos=bool(photos))
-    if length.over:
+    # ТЗ §2.1/§11.3: перед заморозкой payload строится единый план доставки.
+    # Превышение 4096/1024 — больше не отказ, а условие перехода в Rich
+    # Message: формат замораживается в прогрессе вместе с payload (ТЗ §11.3).
+    # Отказ остаётся только для содержимого, не помещающегося даже в Rich
+    # Message (ТЗ §13.1), и для недопустимого числа фотографий.
+    try:
+        plan = build_delivery_plan(preview.html, photos)
+    except AnnouncementRichLimitError as exc:
+        raise AnnouncementStageError(rich_capacity_refusal(exc.check.reason)) from exc
+    except AnnouncementPhotoLimitError:
         raise AnnouncementStageError(
-            "Анонс не помещается в сообщение: "
-            f"{length.length} из {length.limit} символов "
-            f"(превышение {length.excess}). Сократите текст кирпичиков."
+            f"Слишком много фотографий: больше {ANNOUNCEMENT_PHOTO_LIMIT} "
+            "анонс содержать не может."
         )
     # С фото пустой видимый текст не превращается в подпись-точку: вложения
     # уходят без подписи. Форма публикации требует непустой замороженный
@@ -2426,8 +2537,10 @@ def begin_announcement_publication(
     # Прогресс новой версии: step/ids/total заполнит отправитель, а
     # `previous_ids` — адреса уже доставленной версии, которую нужно
     # заменить. Никакой «неизменяемой истории»: при следующей пересборке
-    # этот payload перезаписывается.
-    progress: dict[str, object] = {}
+    # этот payload перезаписывается. Формат доставки пишется сразу
+    # (ТЗ §11.3): после рестарта продолжение не переинтерпретирует
+    # подтверждённые message_id по новому алгоритму.
+    progress: dict[str, object] = {"format": plan.format.value}
     if previous_ids:
         progress["previous_ids"] = previous_ids
     try:
@@ -2689,11 +2802,24 @@ def record_in_place_publication(
             seen_photos.add(file_id)
             checked_photos.append(file_id)
     html = html or ""
-    length = check_announcement_length(html, has_photos=bool(checked_photos))
-    if length.over:
+    # ТЗ §10.1/§11.3: правка на месте может сменить формат — превышение
+    # 4096/1024 является условием перехода, а не отказом. Новый формат
+    # записывается в прогресс вместе с payload (см. `hop` ниже).
+    try:
+        plan = build_delivery_plan(html, checked_photos)
+    except AnnouncementRichLimitError as exc:
+        raise AnnouncementStageError(rich_capacity_refusal(exc.check.reason)) from exc
+    except AnnouncementPhotoLimitError:
         raise AnnouncementStageError(
-            "Анонс не помещается в сообщение: "
-            f"{length.length} из {length.limit} символов."
+            f"Слишком много фотографий: больше {ANNOUNCEMENT_PHOTO_LIMIT} "
+            "анонс содержать не может."
+        )
+    if plan.expected_message_count != len(checked_ids):
+        # План описывает другую композицию доставки (например, альбом
+        # превращается в одно Rich Message): правка на месте невозможна,
+        # требуется замена экземпляра (ТЗ §10.2).
+        raise AnnouncementPublicationError(
+            "Правка на месте не меняет адреса сообщений: состав доставки другой."
         )
     # Та же нормализация замороженного текста, что у `begin`: пустая подпись
     # с фото — невидимый маркер, анонс без фото — техническая заглушка.
@@ -2710,8 +2836,13 @@ def record_in_place_publication(
     try:
         # Шаг 1: разрешённый триггером переход с переносом адресов прошлой
         # версии. Прогресс описывает ту же доставку, поэтому остальные ключи
-        # (`step`/`total`) сохраняются.
-        hop = {**progress, "previous_ids": current_ids}
+        # (`step`/`total`) сохраняются, а формат доставки обновляется по
+        # новому плану (ТЗ §11.3): адреса те же, формат мог смениться.
+        hop = {
+            **progress,
+            "previous_ids": current_ids,
+            "format": plan.format.value,
+        }
         _cas_update_draft(
             session,
             draft_id=row.id,
@@ -2838,6 +2969,18 @@ def _validated_publication_progress(
         "ids": list(ids),
         "total": total,
     }
+    # Формат доставки (ТЗ §11.3): опциональный ключ. Прогресс без него —
+    # историческая публикация, начатая до миграции v4; вызывающий слой не
+    # переинтерпретирует её message_id по новому плану.
+    if "format" in progress:
+        delivery_format = progress.get("format")
+        if not isinstance(delivery_format, str) or (
+            delivery_format not in ALLOWED_DELIVERY_FORMATS
+        ):
+            raise AnnouncementValueError(
+                "В прогрессе публикации некорректный формат доставки."
+            )
+        result["format"] = delivery_format
     # Адреса ПРЕДЫДУЩЕЙ доставленной версии не смешиваются с `ids` текущей
     # отправки: по ним удаляется прошлая копия после успешной замены.
     if "previous_ids" in progress:
