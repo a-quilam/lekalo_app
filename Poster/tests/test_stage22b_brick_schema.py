@@ -31,13 +31,14 @@ class BrickManagementSchemaTests(BrickDatabaseTestCase):
 
     def test_schema_has_revision_and_sessions(self) -> None:
         # Poster 2.6.2: базовая версия 1.0.0 + добавочная миграция 2.
-        self.assertEqual(LATEST_VERSION, 3)
+        self.assertEqual(LATEST_VERSION, 4)
         self.assertEqual(
             self.journal(),
             [
                 (1, "baseline_1_0_0"),
                 (2, "place_photos_2_6_2"),
                 (3, "place_soft_delete"),
+            (4, "announcement_delivery_format"),
             ],
         )
         connection = connect(self.path)
@@ -132,6 +133,7 @@ class BrickManagementSchemaTests(BrickDatabaseTestCase):
                 (1, "baseline_1_0_0"),
                 (2, "place_photos_2_6_2"),
                 (3, "place_soft_delete"),
+            (4, "announcement_delivery_format"),
             ],
         )
 

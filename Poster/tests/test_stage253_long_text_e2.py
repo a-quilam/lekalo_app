@@ -1,21 +1,19 @@
 # tests/test_stage253_long_text_e2.py
 """
-Poster 2.5.3 §7 — приёмка E2: длинный текст остаётся в черновике.
+Poster 2.5.3 §7 + ТЗ rich-формата — приёмка E2: длинный текст доставляется.
 
 Проверяется пользовательский результат через настоящее приложение, FakeBot и
 временную SQLite (`tests/integration_harness.py`): реальная `post_bot.db`,
 `.env` и сеть Telegram не используются.
 
-Что закрепляется (утверждённый владелец §7):
+Что закрепляется (ТЗ §2.1/§14; прежний отказ 1024/4096 заменён Rich-ёмкостью):
 
-- **G.** Длинный текст сохраняется в черновике, но НЕ публикуется; ошибка
-  КОРОТКАЯ — одна строка про лимит, без большого экрана восстановления
-  («Самые длинные поля», «Изменить другое поле», «Без фотографий»).
-  Ввод пользователя (сообщение с текстом и снимок) остаётся в чате, фото и
-  значение — в БД; уже доставленная версия не меняется.
-- **H.** Состояние «текст не помещается» живёт в БД и переживает рестарт
-  службы: короткая пометка видна при открытии черновика, прежний готовый
-  анонс цел.
+- **G.** Длинный текст (превышающий подпись 1024, но не Rich-ёмкость)
+  доставляется Rich Message: ровно одна операция, один message_id; значение
+  и фото остаются в БД целиком. Старого экрана восстановления нет («Самые
+  длинные поля», «Изменить другое поле», «Без фотографий»).
+- **H.** Доставленная версия и её формат переживают рестарт службы: повторной
+  отправки после рестарта нет.
 - **I.** Старого маршрута восстановления больше нет: ни функций
   `_render_length_problem`/`length_problem`, ни обработчика `aw_photo_drop`;
   подделанный `aw_photo_drop` не меняет данные и отвечает «устарело»;
@@ -34,7 +32,6 @@ from tests import ui_texts_expect as cat
 
 try:
     import announcement_controls as controls
-    from handlers.announcement_wizard import AW_PREVIEW, CONVERSATION_NAME
     from tests.integration_harness import (
         HARNESS_IMPORT_ERROR,
         scenario_test,
@@ -60,10 +57,6 @@ except Exception as exc:  # noqa: BLE001 — причина попадает в 
 
 # Подписи — из каталога текстов (config/ui_texts.yaml), а не литералами.
 PHOTOS_TITLE = tr("wizard.photos.title")
-# Отказ по длине различает два места: шаг фото/черновик и правку уже
-# ДОСТАВЛЕННОГО анонса (2.5.4 §3). Смысл один — текст не помещается и не
-# публикуется, поэтому проверка идёт по ключам `wizard.length_refusal.*`.
-CAPTION_LIMIT = 1024
 
 # Формулировки старого экрана восстановления: их быть не должно.
 REMOVED_MARKERS = (
@@ -73,9 +66,9 @@ REMOVED_MARKERS = (
     "Бот не обрезает текст",
 )
 
-# 2.5.3 §7: длинный текст — больше подписи к фото (1024) и меньше лимита без
-# фото (4096), поэтому одно и то же значение проходит без снимка и не
-# проходит с ним.
+# ТЗ §2.1: значение превышает прежний лимит подписи к фото (1024), но не
+# Rich-ёмкость — такой контент доставляется расширенным форматом, а не
+# отклоняется. Одно и то же значение раньше «не проходило» с фото.
 LONG_VALUE = "Длинный текст анонса " * 150  # ~3150 символов
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -130,32 +123,44 @@ def _no_removed_screen(h) -> None:
         assert marker not in shown, f"старый экран вернулся: {marker!r}"
 
 
-# --- G. длинный текст: черновик, короткая ошибка, нет публикации -----------
+# --- G. длинный текст: Rich Message, данные целы ---------------------------
+
+
+def _single_rich_record(h) -> dict:
+    """Единственный вызов sendRichMessage в чате сценария (`KeyError` — нет)."""
+    rich = [record for record in h.bot.rich_records if record["chat_id"] == h.chat_id]
+    assert len(rich) == 1, f"Rich Message отправлен {len(rich)} раз: {len(rich)}"
+    return rich[0]
 
 
 @unittest.skipIf(
     INTEGRATION_IMPORT_ERROR is not None,
     f"интеграционное окружение недоступно: {INTEGRATION_IMPORT_ERROR}",
 )
-class LongTextKeepsDraftTests(unittest.TestCase):
-    """§7: текст сохраняется в черновике, публикации нет, ошибка короткая."""
+class LongTextDeliveredAsRichTests(unittest.TestCase):
+    """ТЗ §2.1/§14: длинный контент доставляется Rich Message, не отказом."""
 
     @scenario_test
-    async def test_long_text_with_photo_is_not_published(self, h) -> None:
+    async def test_long_text_with_photo_is_delivered_as_rich(self, h) -> None:
         await h.text("/start")
         draft = await _draft_at_photo_step(h)
-        photo_update = await h.photo("over-limit-photo")
+        await h.photo("long-photo")
 
-        shown = _screen_and_answers(h)
-        cat.assert_length_refusal(
-            self, shown, CAPTION_LIMIT, f"нет короткой ошибки: {shown!r}"
+        # ТЗ §2.1: 1 фото + текст длиннее подписи — Rich Message, а не отказ.
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        self.assertEqual(stored.photos, ("long-photo",), "фото сохранено")
+        rich = _single_rich_record(h)
+        self.assertEqual(
+            stored.delivered_message_ids,
+            (rich["message_id"],),
+            "ТЗ §5.3: Rich — ровно одно сообщение доставки",
         )
+        # ТЗ §11.3: фактический формат зафиксирован в прогрессе публикации.
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
         _no_removed_screen(h)
 
-        stored = _stored(h, draft.id)
-        self.assertIsNone(stored.publication_status, "превышение не публикуется")
-        self.assertEqual(stored.photos, ("over-limit-photo",), "фото сохранено")
-        # Длинное значение целиком в черновике, а не «предпросмотр».
+        # Длинное значение целиком в БД, ничего не обрезано и не потеряно.
         with h.session_factory() as session:
             from announcement_store import build_announcement_preview
             from tests.integration_harness import DEFAULT_USER_ID
@@ -168,17 +173,14 @@ class LongTextKeepsDraftTests(unittest.TestCase):
                 today=app_today(),
             )
         self.assertIn(LONG_VALUE.strip(), preview.visible_text)
-        # Ввод не потерян: сообщение со снимком осталось в чате.
-        self.assertNotIn(photo_update.message.message_id, h.deleted_ids())
-        self.assertNotIn("Кнопка устарела", h.answer_texts())
 
     @scenario_test
-    async def test_published_version_stays_intact_after_refusal(self, h) -> None:
+    async def test_long_edit_replaces_delivered_version_with_rich(self, h) -> None:
         await h.text("/start")
         draft = await _delivered_with_photo(h, value="Коротко")
-        published = _stored(h, draft.id).publication_text
-        delivered_ids = tuple(_stored(h, draft.id).delivered_message_ids)
-        self.assertEqual(published, "Коротко")
+        published = _stored(h, draft.id)
+        delivered_ids = tuple(published.delivered_message_ids)
+        self.assertEqual(published.publication_text, "Коротко")
 
         # Правка поля через список «📝 Текстовые поля» на самом анонсе.
         instance = _only_active(h, draft.id)
@@ -190,25 +192,26 @@ class LongTextKeepsDraftTests(unittest.TestCase):
         ]
         self.assertTrue(selected, f"нет списка полей: {h.live_buttons()}")
         await h.callback(selected[0])
-        long_message = await h.text(LONG_VALUE)
+        await h.text(LONG_VALUE)
 
-        shown = _screen_and_answers(h)
-        cat.assert_length_refusal(self, shown, msg=f"нет короткой ошибки: {shown!r}")
-        _no_removed_screen(h)
-        # Ввод с новым текстом остался в чате — сократить можно им же.
-        self.assertNotIn(long_message.message.message_id, h.deleted_ids())
-
+        # ТЗ §10.2: формат меняется (photo → rich) — контролируемая замена
+        # экземпляра, а не отказ: новая версия доставлена Rich Message.
         stored = _stored(h, draft.id)
         self.assertEqual(stored.publication_status, "sent")
-        self.assertEqual(
-            stored.publication_text, published, "доставленная версия изменилась"
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
+        rich = _single_rich_record(h)
+        self.assertEqual(stored.delivered_message_ids, (rich["message_id"],))
+        self.assertNotEqual(
+            stored.delivered_message_ids,
+            delivered_ids,
+            "замена экземпляра: Rich Message — новое сообщение",
         )
-        self.assertEqual(stored.delivered_message_ids, delivered_ids, "анонс переиздан")
-        # В чате по-прежнему ровно одна версия анонса с прежним текстом.
-        self.assertEqual(h.bot.content_text(h.chat_id, delivered_ids[0]), published)
+        _no_removed_screen(h)
+        # §30–31: прежняя версия остаётся в чате архивным снимком.
+        self.assertEqual(h.bot.content_text(h.chat_id, delivered_ids[0]), "Коротко")
 
 
-# --- H. состояние из БД, переживает рестарт --------------------------------
+# --- H. доставленная версия переживает рестарт -----------------------------
 
 
 @unittest.skipIf(
@@ -216,22 +219,23 @@ class LongTextKeepsDraftTests(unittest.TestCase):
     f"интеграционное окружение недоступно: {INTEGRATION_IMPORT_ERROR}",
 )
 class LongTextSurvivesRestartTests(unittest.TestCase):
-    """§7: «не помещается» вычисляется из БД, а не из флага в `user_data`."""
+    """Формат и адреса доставки хранятся в БД и переживают рестарт."""
 
     @scenario_test
-    async def test_restart_keeps_long_draft_and_published_announcement(self, h) -> None:
+    async def test_restart_keeps_delivered_rich_announcement(self, h) -> None:
         await h.text("/start")
         # Готовый анонс: его версия после рестарта обязана остаться прежней.
         delivered = await _delivered_with_photo(h, value="Коротко")
         published = _stored(h, delivered.id)
         self.assertEqual(published.publication_status, "sent")
 
-        # Новый черновик с длинным текстом и фото: не публикуется.
+        # Новый черновик с длинным текстом и фото: доставляется Rich Message.
         await h.text("/start")
         draft = await _draft_at_photo_step(h)
         await h.photo("long-photo")
-        cat.assert_length_refusal(self, _screen_and_answers(h))
-        self.assertIsNone(_stored(h, draft.id).publication_status)
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
 
         await h.restart()
         self.assertIsNone(
@@ -239,25 +243,27 @@ class LongTextSurvivesRestartTests(unittest.TestCase):
             "состояние диалога должно потеряться",
         )
 
-        # Открытие черновика из «Мои анонсы»: пометка пересчитана из БД.
+        # Открытие из «Мои анонсы»: §29–30 — готовый анонс переиздаётся
+        # новым экземпляром. Формат сохраняется: переиздание тоже Rich.
         await h.text("/start")
         await h.callback("my_announcements")
         await h.callback(f"aw_open:{draft.id}")
-        screen = h.screen_text()
-        cat.assert_length_refusal(
-            self, screen, CAPTION_LIMIT, f"нет пометки после рестарта: {screen!r}"
-        )
-        _no_removed_screen(h)
 
         restored = _stored(h, draft.id)
-        self.assertIsNone(restored.publication_status, "черновик не опубликован")
+        self.assertEqual(restored.publication_status, "sent")
         self.assertEqual(restored.photos, ("long-photo",), "фото пережило рестарт")
+        self.assertEqual(restored.publication_progress.get("format"), "rich")
+        rich_all = [
+            record for record in h.bot.rich_records if record["chat_id"] == h.chat_id
+        ]
+        self.assertEqual(len(rich_all), 2, "переиздание — второй Rich Message")
+        self.assertEqual(restored.delivered_message_ids, (rich_all[-1]["message_id"],))
 
-        # Прежний готовый анонс цел: тот же текст и те же адреса.
+        # Прежний готовый анонс цел: тот же текст и те же адреса (его из
+        # списка не открывали — переиздания у него нет).
         still = _stored(h, delivered.id)
         self.assertEqual(still.publication_text, published.publication_text)
         self.assertEqual(still.delivered_message_ids, published.delivered_message_ids)
-        self.assertEqual(h.dialog_state(name=CONVERSATION_NAME), AW_PREVIEW)
 
 
 # --- I. старый маршрут удалён ---------------------------------------------
@@ -304,11 +310,12 @@ class RemovedRouteTests(unittest.TestCase):
     @scenario_test
     async def test_forged_photo_drop_is_stale_and_keeps_data(self, h) -> None:
         await h.text("/start")
-        draft = await _draft_at_photo_step(h)
+        draft = await _draft_at_photo_step(h, value="Коротко")
         await h.photo("kept-photo")
         stored = _stored(h, draft.id)
         self.assertEqual(stored.photos, ("kept-photo",))
-        self.assertIsNone(stored.publication_status)
+        self.assertEqual(stored.publication_status, "sent")
+        delivered_ids = tuple(stored.delivered_message_ids)
 
         await h.callback(f"aw_photo_drop:{draft.id}:{stored.revision}")
 
@@ -317,7 +324,14 @@ class RemovedRouteTests(unittest.TestCase):
         cat.assert_stale(self, answers, f"ответ на подделку: {answers!r}")
         after = _stored(h, draft.id)
         self.assertEqual(after.photos, ("kept-photo",), "фото не удалены")
-        self.assertIsNone(after.publication_status, "подделка ничего не отправила")
+        self.assertEqual(
+            after.publication_status, "sent", "подделка не меняет статус доставки"
+        )
+        self.assertEqual(
+            after.delivered_message_ids,
+            delivered_ids,
+            "подделка ничего не отправила",
+        )
 
 
 if __name__ == "__main__":

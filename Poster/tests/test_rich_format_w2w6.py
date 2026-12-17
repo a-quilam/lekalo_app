@@ -1,0 +1,343 @@
+# tests/test_rich_format_w2w6.py
+"""
+ТЗ rich-формата W2–W6 — регрессионные тесты нового формата доставки.
+
+Проверяется пользовательский результат через настоящее приложение, FakeBot и
+временную SQLite (`tests/integration_harness.py`); реальная `post_bot.db`,
+`.env` и сеть Telegram не используются.
+
+Что закрепляется:
+
+- **Матрица формата (ТЗ §2.1):** пороги 4096 (без фото) и 1024 (с фото) —
+  УСЛОВИЕ ПЕРЕХОДА в Rich Message, а не отказ. Отказ — только больше десяти
+  фото или вне Rich-ёмкости (ТЗ §14).
+- **Доставка (W2/W3):** 1 фото + 5475 символов доставляется РОВНО ОДНИМ
+  `sendRichMessage`; фактический формат попадает в прогресс публикации и в
+  экземпляр (`delivery_format`), управление живёт на самом сообщении.
+- **Правка на месте (W5):** Rich→Rich правится `editMessageText` с параметром
+  `rich_message` (`edit_rich_message`), без новой отправки: адреса и
+  поколение экземпляра не меняются, обновляется отпечаток содержимого.
+- **Отказ вместимости (W6):** текст длиннее 32768 кодовых точек не
+  доставляется: короткая причина (`wizard.length_refusal.*`), анонс и ввод
+  целы, значение остаётся в незавершённой правке.
+
+Запуск из каталога Poster:
+    .venv/bin/python -m unittest tests.test_rich_format_w2w6 -v
+"""
+
+from __future__ import annotations
+
+import unittest
+
+from delivery import (
+    ANNOUNCEMENT_PHOTO_LIMIT,
+    delivery_fingerprint,
+    needs_control_panel,
+)
+from tests import ui_texts_expect as cat
+
+try:
+    import announcement_controls as controls
+    from announcement_format import (
+        RICH_TEXT_LIMIT,
+        AnnouncementFormat,
+        AnnouncementPhotoLimitError,
+        AnnouncementRichLimitError,
+        build_delivery_plan,
+        choose_announcement_format,
+    )
+    from tests.integration_harness import (
+        HARNESS_IMPORT_ERROR,
+        scenario_test,
+    )
+    from tests.test_poster2_delivery import _stored, _to_photo_step
+    from tests.test_stage25_delivery_instances import _only_active
+
+    INTEGRATION_IMPORT_ERROR = HARNESS_IMPORT_ERROR
+except Exception as exc:  # noqa: BLE001 — причина попадает в skip-сообщение
+    INTEGRATION_IMPORT_ERROR = str(exc)
+
+
+# Значение из ТЗ (приёмка): больше подписи к фото (1024) и прежнего
+# порога 4096, но внутри Rich-ёмкости — доставляется расширенным форматом.
+E2E_LONG_VALUE = "а" * 5475
+# Больше Rich-ёмкости: доставить нельзя ни одним форматом (ТЗ §14).
+OVER_CAPACITY_VALUE = "а" * (RICH_TEXT_LIMIT + 100)
+
+
+# --- матрица формата (ТЗ §2.1) ---------------------------------------------
+
+
+class FormatMatrixTests(unittest.TestCase):
+    """Пороги 4096/1024 переключают формат; отказ — только лимиты продукта."""
+
+    def test_matrix_boundaries(self) -> None:
+        choose = choose_announcement_format
+        self.assertEqual(choose(4095, 0), AnnouncementFormat.TEXT)
+        self.assertEqual(choose(4096, 0), AnnouncementFormat.TEXT)
+        self.assertEqual(choose(4097, 0), AnnouncementFormat.RICH)
+        self.assertEqual(choose(1023, 1), AnnouncementFormat.PHOTO)
+        self.assertEqual(choose(1024, 1), AnnouncementFormat.PHOTO)
+        self.assertEqual(choose(1025, 1), AnnouncementFormat.RICH)
+        self.assertEqual(choose(1023, 2), AnnouncementFormat.ALBUM)
+        self.assertEqual(choose(1025, 2), AnnouncementFormat.RICH)
+
+    def test_eleven_photos_are_refused(self) -> None:
+        with self.assertRaises(AnnouncementPhotoLimitError):
+            choose_announcement_format(100, ANNOUNCEMENT_PHOTO_LIMIT + 1)
+
+    def test_rich_plan_carries_html_and_media(self) -> None:
+        # 2 фото + текст больше подписи (1024) — формат RICH (ТЗ §2.1).
+        plan = build_delivery_plan(f"<p>{'а' * 5000}</p>", ["p1", "p2"])
+        self.assertIs(plan.format, AnnouncementFormat.RICH)
+        payload = plan.rich_payload
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        # HTML несут как есть (преобразованный), медиа — отдельным списком.
+        self.assertIn("а" * 100, str(payload.get("html")))
+        self.assertEqual(len(payload.get("media") or []), 2, "медиа в payload")
+        # ТЗ §5.3: Rich — одна операция, одно сообщение.
+        self.assertEqual(plan.operation_count, 1)
+        self.assertEqual(plan.expected_message_count, 1)
+        self.assertFalse(plan.needs_control_panel, "у Rich нет отдельной панели")
+
+    def test_text_plan_has_no_rich_payload(self) -> None:
+        plan = build_delivery_plan("<p>Короткий</p>", [])
+        self.assertIs(plan.format, AnnouncementFormat.TEXT)
+        self.assertIsNone(plan.rich_payload)
+
+    def test_over_capacity_is_refused(self) -> None:
+        with self.assertRaises(AnnouncementRichLimitError) as caught:
+            build_delivery_plan(f"<p>{OVER_CAPACITY_VALUE}</p>", [])
+        self.assertEqual(caught.exception.check.reason, "text")
+
+
+# --- W2/W3: доставка 1 фото + 5475 символов --------------------------------
+
+
+@unittest.skipIf(
+    INTEGRATION_IMPORT_ERROR is not None,
+    f"интеграционное окружение недоступно: {INTEGRATION_IMPORT_ERROR}",
+)
+class RichDeliveryE2ETests(unittest.TestCase):
+    """Длинный контент доставляется Rich Message и учитывается экземпляром."""
+
+    @scenario_test
+    async def test_one_photo_5475_chars_is_one_rich_message(self, h) -> None:
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=E2E_LONG_VALUE)
+        await h.photo("rich-photo")
+
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        self.assertEqual(stored.photos, ("rich-photo",))
+        # ТЗ §5.3: Rich — ровно одна операция доставки.
+        rich = [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id]
+        self.assertEqual(len(rich), 1, f"Rich-вызовов {len(rich)}")
+        self.assertEqual(stored.delivered_message_ids, (rich[0]["message_id"],))
+        # W3: фактический формат зафиксирован в прогрессе публикации.
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
+        # W2: экземпляр знает фактический формат.
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "rich")
+        self.assertFalse(needs_control_panel(1, instance.delivery_format))
+        # W4: клавиатура управления приатачена к самому Rich Message
+        # (отдельно после доставки — `editMessageReplyMarkup`).
+        markup_calls = [
+            c
+            for c in h.calls
+            if c["type"] == "edit_markup"
+            and c.get("message_id") == rich[0]["message_id"]
+        ]
+        self.assertTrue(
+            any(c.get("reply_markup") for c in markup_calls),
+            "клавиатура не приатачена к Rich Message",
+        )
+        # Второй копии анонса в чате нет: обычных фото-отправок не было.
+        self.assertEqual(
+            [c for c in h.calls if c["type"] in {"photo", "media_group"}],
+            [],
+            "кроме Rich Message были обычные медиа-отправки",
+        )
+
+    @scenario_test
+    async def test_rich_capacity_refusal_keeps_everything(self, h) -> None:
+        """W6: вне Rich-ёмкости — короткий отказ, ввод и анонс целы."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value="Коротко")
+        await h.photo("kept-photo")
+        sent = _stored(h, draft.id)
+        self.assertEqual(sent.publication_status, "sent")
+        published = sent.publication_text
+        message_id = int(_only_active(h, draft.id).message_ids[0])
+
+        # Правка поля доставленного анонса непоместившимся текстом.
+        instance = _only_active(h, draft.id)
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        selected = [
+            data
+            for _label, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected, f"нет списка полей: {h.live_buttons()}")
+        await h.callback(selected[0])
+        long_message = await h.text(OVER_CAPACITY_VALUE)
+
+        # Короткая причина (ключ каталога), анонс не менялся.
+        shown = "\n".join([h.screen_text(), *h.reply_texts(), *h.answer_texts()])
+        cat.assert_shows(
+            self,
+            shown,
+            "wizard.length_refusal.edit_not_applied",
+            f"нет отказа вместимости: {shown!r}",
+        )
+        self.assertNotIn(
+            long_message.message.message_id,
+            h.deleted_ids(),
+            "ввод с длинным текстом удалён",
+        )
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_text, published, "анонс переписан")
+        self.assertEqual(stored.delivered_message_ids, (message_id,))
+        self.assertEqual(
+            h.bot.content_text(h.chat_id, message_id),
+            published,
+            "сообщение анонса изменено",
+        )
+        # Значение сохранено в незавершённой правке: сокращение им же.
+        value_row = _description_value(h, draft.id)
+        self.assertIsNotNone(value_row)
+        assert value_row is not None
+        self.assertIn(OVER_CAPACITY_VALUE, value_row[2] or "", "ввод потерян")
+
+
+# --- W5: правка Rich→Rich на месте ------------------------------------------
+
+
+@unittest.skipIf(
+    INTEGRATION_IMPORT_ERROR is not None,
+    f"интеграционное окружение недоступно: {INTEGRATION_IMPORT_ERROR}",
+)
+class RichInPlaceEditTests(unittest.TestCase):
+    """Rich→Rich: `edit_rich_message`, без повторной отправки (ТЗ §10.2)."""
+
+    @scenario_test
+    async def test_rich_edit_updates_same_message_in_place(self, h) -> None:
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=E2E_LONG_VALUE)
+        await h.photo("rich-photo")
+        instance = _only_active(h, draft.id)
+        message_id = int(instance.message_ids[0])
+        self.assertEqual(instance.delivery_format, "rich")
+        fingerprint_before = instance.fingerprint
+        sends_before = len(h.bot.rich_records)
+
+        # Правка текстового поля: новое содержимое тоже формат RICH.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        selected = [
+            data
+            for _label, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected, f"нет списка полей: {h.live_buttons()}")
+        await h.callback(selected[0])
+        await h.text("Правка rich-анонса " * 260)  # ~5500 символов, всё ещё RICH
+
+        # W5: правка на месте — ровно одна правка Rich Message НОВЫМ
+        # содержимым (синхронизации экрана не в счёт: у них прежний payload).
+        applied = [
+            e
+            for e in h.bot.rich_edit_records
+            if "Правка rich-анонса" in repr(e.get("rich_message"))
+        ]
+        self.assertEqual(len(applied), 1, f"правок новым текстом {len(applied)}")
+        self.assertEqual(applied[0]["message_id"], message_id, "правка не того адреса")
+        self.assertEqual(applied[0]["chat_id"], h.chat_id, "правка не в чате анонса")
+        # Повторной отправки нет: Rich Message не переиздавался.
+        self.assertEqual(len(h.bot.rich_records), sends_before, "анонс переиздан")
+
+        stored = _stored(h, draft.id)
+        self.assertIn("Правка rich-анонса", stored.publication_text or "")
+        self.assertEqual(stored.delivered_message_ids, (message_id,))
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
+        # W5: обновлён отпечаток содержимого того же экземпляра.
+        after = _only_active(h, draft.id)
+        self.assertEqual(after.id, instance.id, "экземпляр заменён")
+        self.assertEqual(after.message_ids, (message_id,))
+        self.assertIsNot(after.fingerprint, fingerprint_before)
+        self.assertEqual(
+            after.fingerprint,
+            delivery_fingerprint(stored.publication_text or "", ("rich-photo",)),
+            "отпечаток не соответствует новой версии",
+        )
+        # В чате текст Rich Message обновлён (payload с новым HTML).
+        self.assertEqual(
+            h.bot._message_content[(h.chat_id, message_id)][0],
+            "rich",
+            "сообщение перестало быть Rich",
+        )
+
+    @scenario_test
+    async def test_rich_to_photo_change_replaces_instance(self, h) -> None:
+        """Смена формата (rich → photo) — контролируемая замена (ТЗ §10.2)."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=E2E_LONG_VALUE)
+        await h.photo("rich-photo")
+        rich = [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id]
+        self.assertEqual(len(rich), 1)
+        instance = _only_active(h, draft.id)
+
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        selected = [
+            data
+            for _label, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        await h.callback(selected[0])
+        await h.text("Коротко")
+
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        self.assertIn("Коротко", stored.publication_text or "")
+        # Формат сменился: обычное фото с подписью вместо Rich Message.
+        self.assertEqual(stored.publication_progress.get("format"), "photo")
+        self.assertEqual(
+            _only_active(h, draft.id).delivery_format,
+            "photo",
+            "формат экземпляра не обновлён",
+        )
+        # Правки Rich Message новым (коротким) текстом быть не могло:
+        # смена формата идёт заменой, а не правкой rich-сообщения.
+        self.assertFalse(
+            [
+                e
+                for e in h.bot.rich_edit_records
+                if "Коротко" in repr(e.get("rich_message"))
+            ],
+            "смена формата применена правкой Rich Message",
+        )
+
+
+# --- помощники --------------------------------------------------------------
+
+
+def _description_value(h, draft_id: int) -> tuple[int, str, str] | None:
+    """Строка значения кирпичика «[main]» из БД (state, value_json)."""
+    from sqlalchemy import text
+
+    with h.session_factory() as session:
+        rows = session.execute(
+            text(
+                "SELECT brick_id, state, value_json FROM announcement_values "
+                "WHERE draft_id = :draft_id ORDER BY brick_id"
+            ),
+            {"draft_id": int(draft_id)},
+        ).all()
+    for brick_id, state, value_json in rows:
+        if state == "valid" and value_json:
+            return (int(brick_id), str(state), str(value_json))
+    return None
+
+
+if __name__ == "__main__":
+    unittest.main()

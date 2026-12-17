@@ -49,7 +49,13 @@ from telegram.ext import (
 
 import announcement_controls
 import delivery
+from announcement_format import (
+    AnnouncementPhotoLimitError,
+    AnnouncementRichLimitError,
+    build_delivery_plan,
+)
 from announcement_instances import (
+    ALLOWED_DELIVERY_FORMATS,
     archive_instance,
     get_active_instance,
     get_instance,
@@ -147,10 +153,10 @@ from place_store import (
     place_emoji,
     search_places,
 )
+from rich_message import edit_rich_message
 from template_compiler import (
     PLACEHOLDER_TEXT,
     TemplateCompileError,
-    check_announcement_length,
 )
 from template_store import (
     TemplateError,
@@ -3716,9 +3722,17 @@ async def _save_question_value(
                         fields,
                         found[0],
                         editing=True,
-                        error=_length_refusal_text(refusal),
+                        error=_length_refusal_text(
+                            refusal, photos=len(updated.publication_photos)
+                        ),
                     )
-                await _answer(update, _length_refusal_text(refusal), alert=True)
+                await _answer(
+                    update,
+                    _length_refusal_text(
+                        refusal, photos=len(updated.publication_photos)
+                    ),
+                    alert=True,
+                )
             return AW_PREVIEW
         if drop_input:
             # Ввод удаляется только после ПОДТВЕРЖДЁННОЙ доставки.
@@ -4013,7 +4027,10 @@ async def _show_announcement_controls(
     await dismiss_contact(update, context)
     chat_id = ctx.chat(update).id
     keyboard = _control_keyboard(details, instance)
-    if delivery.needs_control_panel(len(details.publication_photos)):
+    if delivery.needs_control_panel(
+        len(details.publication_photos),
+        getattr(instance, "delivery_format", None),
+    ):
         panel_id = instance.panel_message_id
         if panel_id is None:
             return
@@ -4081,7 +4098,10 @@ async def _apply_field_list(
         return False
     chat_id = ctx.chat(update).id
     keyboard = _field_list_keyboard(fields, instance.id, page)
-    if delivery.needs_control_panel(len(details.publication_photos)):
+    if delivery.needs_control_panel(
+        len(details.publication_photos),
+        getattr(instance, "delivery_format", None),
+    ):
         panel_id = instance.panel_message_id
         if panel_id is None:
             return True
@@ -4396,17 +4416,19 @@ async def _field_length_error(
     details,
     instance,
     field: AnnouncementFieldState,
-    check,
+    refusal,
     snapshot: dict[str, object],
 ) -> int:
     """
-    Экран ошибки длины для правки ДОСТАВЛЕННОГО анонса (2.5.4 §3).
+    Экран отказа вместимости для правки ДОСТАВЛЕННОГО анонса (2.5.4 §3, ТЗ §14).
 
-    Длинный текст уже сохранён в незавершённой правке (значение в БД), а
-    опубликованный пост и его сообщение в чате не тронуты. На самом
-    управлении анонса показывается короткая причина и ровно две кнопки:
-    неактивная подсказка «⏳ Ожидаю текст короче» и «Отменить». Никаких
-    списков полей, «Назад», «Обзора» и «уберите фото»: фото может не быть.
+    Новый контент не доставлен, потому что не помещается даже в Rich Message
+    (пороги 4096/1024 отказом больше не являются — длиннее уходит расширенным
+    форматом). Значение уже сохранено в незавершённой правке, а опубликованный
+    пост и его сообщение в чате не тронуты. На самом управлении анонса
+    показывается короткая причина и ровно две кнопки: неактивная подсказка
+    «⏳ Ожидаю текст короче» и «Отменить». Никаких списков полей, «Назад»,
+    «Обзора» и «уберите фото»: фото может не быть.
 
     Пользовательское сообщение с длинным текстом НЕ удаляется — это и есть
     сохранённый ввод, которым автор сократит текст.
@@ -4422,12 +4444,15 @@ async def _field_length_error(
     # короткий) текст считался бы устаревшим и не заменил незавершённую
     # правку.
     _set_details(_ui(context), details)
-    text = tr(
-        "wizard.length_refusal.edit_not_applied",
-        length=check.length,
-        limit=check.limit,
+    text = _length_refusal_text(
+        refusal,
+        edit=True,
+        photos=len(details.publication_photos),
     )
-    has_panel = delivery.needs_control_panel(len(details.publication_photos))
+    has_panel = delivery.needs_control_panel(
+        len(details.publication_photos),
+        getattr(instance, "delivery_format", None),
+    )
     shown = await announcement_field_input.apply_length_error_screen(
         context.bot,
         ctx.chat(update).id,
@@ -4622,7 +4647,7 @@ async def _save_field_input_value(
                     draft_edit_snapshot,
                 )
             message = (
-                _length_refusal_text(refusal)
+                _length_refusal_text(refusal, photos=len(fresh.publication_photos))
                 if refusal is not None
                 else APPLY_FAILED_TEXT
             )
@@ -6180,7 +6205,7 @@ async def _save_extra_value(
             # `_finish_and_deliver`, а ввод остаётся в чате (2.5.3 §7).
             refusal = _length_check(update, fresh)
             notice_failed = (
-                _length_refusal_text(refusal)
+                _length_refusal_text(refusal, photos=len(fresh.publication_photos))
                 if refusal is not None
                 else APPLY_FAILED_TEXT
             )
@@ -6585,14 +6610,16 @@ async def _render_preview(
     _set_details(ui, preview.draft)
     lines = _preview_summary_lines(preview, _user_id(update))
     lines.extend(_preview_block(preview))
-    # 2.5.3 §7: превышение лимита — состояние черновика, а не флаг в
-    # `user_data`. Оно пересчитывается из БД, поэтому короткая пометка видна
-    # и после рестарта службы: «не отправлено: текст не помещается».
-    length = check_announcement_length(
-        preview.html, has_photos=bool(preview.draft.photos)
-    )
-    if length.over:
-        lines.insert(2, _length_refusal_text(length))
+    # 2.5.3 §7 / ТЗ §14: пометка о вместимости — состояние черновика, а не
+    # флаг в `user_data`. Оно пересчитывается из БД, поэтому видна и после
+    # рестарта службы. Пороги 4096/1024 пометкой больше не являются: длиннее
+    # уходит Rich Message, отказ — только вне Rich-ёмкости.
+    refusal = _delivery_capacity_error(preview.html, tuple(preview.draft.photos))
+    if refusal is not None:
+        lines.insert(
+            2,
+            _length_refusal_text(refusal, photos=len(preview.draft.photos)),
+        )
     # S3 п.11: шутка пустого анонса — только в нижнем служебном экране,
     # никогда внутри самого текста анонса выше.
     if not preview.visible_text and not preview.draft.photos:
@@ -6675,28 +6702,70 @@ async def _render_preview_error(
     return AW_PREVIEW
 
 
-def _length_refusal_text(check) -> str:
-    """
-    КОРОТКАЯ ошибка превышения лимита (2.5.3 §7, 2.5.4 §3.3).
+# Причины отказа вместимости Rich Message (ТЗ §13.1/§14): короткие пояснения
+# для подстановки {detail} в строки каталога `wizard.length_refusal.*`.
+# Причина приходит исключением плана доставки; тексты каталога — единый
+# источник формулировок, поэтому перечень повторяет announcement_format.
+_RICH_CAPACITY_DETAILS = {
+    "text": "Слишком длинный текст.",
+    "blocks": "Слишком много блоков текста.",
+    "depth": "Слишком глубокая вложенность форматирования.",
+    "media": "Слишком много фотографий.",
+}
 
-    Совет зависит от фактического вида сообщения: у подписи к фото («уберите
-    фото») он уместен, а у анонса БЕЗ фотографий предлагать убрать нечего —
-    там только «сократите текст». Посторонние действия не предлагаются.
+
+def _capacity_refusal_detail(refusal) -> str:
+    """Короткое пояснение причины отказа вместимости (ТЗ §13.1)."""
+    if isinstance(refusal, AnnouncementPhotoLimitError):
+        # Продуктовый лимит фотографий (10) — он и раньше был отказом.
+        return _RICH_CAPACITY_DETAILS["media"]
+    reason = getattr(getattr(refusal, "check", None), "reason", None)
+    return _RICH_CAPACITY_DETAILS.get(reason, "Сократите текст или количество абзацев.")
+
+
+def _length_refusal_text(refusal, *, edit: bool = False, photos: int = 0) -> str:
     """
-    key = (
-        "wizard.length_refusal.not_pomeschaetsya"
-        if getattr(check, "has_photos", False)
-        else "wizard.length_refusal.not_pomeschaetsya_bez_foto"
-    )
-    return tr(key, length=check.length, limit=check.limit)
+    КОРОТКАЯ причина отказа доставки (ТЗ §13.1/§14).
+
+    Пороги 4096/1024 больше не отказывают: содержимое длиннее уходит
+    Rich Message (ТЗ §2.1). Отказ теперь только о вместимости — содержимое
+    не помещается даже в расширенный формат, или фотографий больше десяти.
+    Различие «с фото / без фото» сохранено в ключах каталога (у без фото
+    была своя строка ещё 2.5.3); формулировки после перехода на вместимость
+    совпадают. `edit=True` — экран незавершённой правки доставленного
+    анонса: текст объясняет, что введённое сохранено и как его заменить.
+    """
+    if edit:
+        key = "wizard.length_refusal.edit_not_applied"
+    elif photos:
+        key = "wizard.length_refusal.not_pomeschaetsya"
+    else:
+        key = "wizard.length_refusal.not_pomeschaetsya_bez_foto"
+    return tr(key, detail=_capacity_refusal_detail(refusal))
+
+
+def _delivery_capacity_error(html: str, photos) -> Exception | None:
+    """
+    Отказ вместимости плана доставки (`None` — анонс доставим, ТЗ §2.1/§14).
+
+    Проверка идёт тем же `build_delivery_plan`, что и сама доставка: пороги
+    4096/1024 — условие перехода в Rich Message, а не ошибка. Отказ теперь
+    только реальный блокер — превышены лимиты самого Rich Message или
+    фотографий больше десяти.
+    """
+    try:
+        build_delivery_plan(html, tuple(photos))
+    except (AnnouncementPhotoLimitError, AnnouncementRichLimitError) as exc:
+        return exc
+    return None
 
 
 def _length_check(update: Update, details, *, user_id: int | None = None):
     """
-    Проверяет лимит готового текста по данным БД (`None` — не измерить).
+    Проверяет вместимость готового текста по данным БД (`None` — доставим).
 
-    Состояние «текст не помещается» вычисляется заново из черновика, а не
-    хранится флагом в `user_data`: после рестарта службы оно остаётся верным.
+    Состояние «не помещается» вычисляется заново из черновика, а не хранится
+    флагом в `user_data`: после рестарта службы оно остаётся верным.
     """
     try:
         with SessionLocal() as session:
@@ -6710,20 +6779,17 @@ def _length_check(update: Update, details, *, user_id: int | None = None):
             )
     except (AnnouncementError, TemplateError, TemplateCompileError, BrickError):
         return None
-    check = check_announcement_length(
-        preview.html, has_photos=bool(preview.draft.photos)
-    )
-    return check if check.over else None
+    return _delivery_capacity_error(preview.html, tuple(preview.draft.photos))
 
 
 async def _render_length_refusal(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     preview,
-    check,
+    refusal,
 ) -> int:
     """
-    Отказ от публикации при превышении лимита: короткая ошибка (2.5.3 §7).
+    Отказ от публикации: содержимое не помещается даже в Rich Message (ТЗ §14).
 
     Данные и фото НЕ меняются и не удаляются: значения кирпичиков сохранены
     с CAS, `file_id` лежат в черновике, сообщение пользователя остаётся в
@@ -6734,7 +6800,7 @@ async def _render_length_refusal(
     details = preview.draft
     ui = _ui(context)
     _set_details(ui, details)
-    text = _length_refusal_text(check)
+    text = _length_refusal_text(refusal, photos=len(details.photos))
     if getattr(update, "callback_query", None) is not None:
         # Нажатие кнопки: короткий ответ, экран в чате не появляется.
         await _answer(update, text, alert=True)
@@ -7028,7 +7094,7 @@ async def _render_photo_mode(
         details, instance, page, clear_confirm=clear_confirm
     )
     chat_id = ctx.chat(update).id
-    if delivery.needs_control_panel(total):
+    if delivery.needs_control_panel(total, getattr(instance, "delivery_format", None)):
         panel_id = instance.panel_message_id
         if panel_id is None:
             return AW_PREVIEW
@@ -7656,15 +7722,14 @@ async def _finish_and_deliver(
                 reason=reason,
             ),
         )
-    # S4 §5.2 / §7 (2.5.3): лимит проверяется ДО доставки по данным из БД.
-    # Превышение не лечится автосокращением и не режется на части: текст и
-    # фото остаются в черновике, а автор видит КОРОТКУЮ ошибку. Большого
-    # экрана восстановления больше нет.
-    length = check_announcement_length(
-        preview.html, has_photos=bool(preview.draft.photos)
-    )
-    if length.over:
-        return await _render_length_refusal(update, context, preview, length)
+    # S4 §5.2 / §7 (2.5.3) / ТЗ §14: вместимость проверяется ДО доставки по
+    # данным из БД тем же планом, которым будет доставляться. Пороги
+    # 4096/1024 — условие перехода в Rich Message, а не отказ; отказ — только
+    # вне Rich-ёмкости (или больше десяти фото). Автосокращения и разрезания
+    # нет: текст и фото остаются в черновике, автор видит КОРОТКУЮ ошибку.
+    refusal = _delivery_capacity_error(preview.html, tuple(preview.draft.photos))
+    if refusal is not None:
+        return await _render_length_refusal(update, context, preview, refusal)
     current = _delivery_fingerprint(preview.html, preview.draft.photos)
     if details.publication_status == PUBLICATION_STATUS_SENT:
         if (
@@ -7813,12 +7878,41 @@ async def _promote_live_post(
         or (shown_files is not None and shown_files != photos)
     ):
         return None
+    # ТЗ §11.3: прогресс несёт фактический формат доставки показанного блока.
+    # Источник — состояние живого блока (его пишет синхронизация после
+    # подтверждённой отправки/правки), валидированный по whitelist форматов.
+    shown_format = state.get("format")
+    if shown_format not in ALLOWED_DELIVERY_FORMATS:
+        shown_format = None
+    # Формат обязан совпадать с планом ТЕКУЩЕГО контента: отпечаток уже
+    # доказал совпадение содержимого, а формат — производная содержимого
+    # (ТЗ §4). Отличие означало бы устаревшее состояние — признавать блок
+    # доставленным по нему нельзя.
+    try:
+        plan = build_delivery_plan(html, photos)
+    except (AnnouncementPhotoLimitError, AnnouncementRichLimitError) as exc:
+        logger.info(
+            "Живой блок #%s не признан доставленным: план не построен (%s).",
+            details.draft_id,
+            exc,
+        )
+        return None
+    if shown_format is not None and shown_format != plan.format.value:
+        logger.info(
+            "Живой блок #%s показан как %r, текущий план %r — без промоушена.",
+            details.draft_id,
+            shown_format,
+            plan.format.value,
+        )
+        return None
+    live_format = shown_format or plan.format.value
     total = len(delivery.media_batches(len(photos))) or 1
     progress: dict[str, object] = {
         "fingerprint": current,
         "step": total,
         "ids": list(ids),
         "total": total,
+        "format": live_format,
     }
     try:
         with SessionLocal() as session:
@@ -7857,6 +7951,7 @@ async def _promote_live_post(
     # §24/§30: подтверждённый пост становится активным экземпляром, прежний
     # активный архивируется. Для 2+ фото досылается одна панель управления.
     # Заменённые версии НЕ удаляются: они остаются архивными в истории.
+    # Формат доставки — фактический формат признанного блока (ТЗ §11.2).
     await _ensure_delivered_instance(
         context.bot,
         ctx.chat(update).id,
@@ -7864,6 +7959,7 @@ async def _promote_live_post(
         ids,
         photos,
         fingerprint=current,
+        format=live_format,
     )
     return promoted
 
@@ -8168,14 +8264,15 @@ async def _apply_in_place_change(
 
     Пока структура медиа та же (0/1/N фото не меняется), новая версия НЕ
     отправляется: правится существующее сообщение (`editMessageText` /
-    `editMessageCaption` / `editMessageMedia`), поэтому адреса доставки,
-    поколение экземпляра и кнопки остаются на месте, а в чате не появляется
-    вторая копия анонса.
+    `editMessageCaption` / `editMessageMedia`, для Rich — `edit_rich_message`),
+    поэтому адреса доставки, поколение экземпляра и кнопки остаются на месте,
+    а в чате не появляется вторая копия анонса.
 
-    `None` — правка на месте неприменима: состав медиа изменился, активного
-    экземпляра нет, либо Telegram отказал. Тогда вызывающий слой идёт обычным
-    путём замены экземпляра (§28: смена структуры — контролируемая замена),
-    а прежний активный остаётся нетронутым до подтверждённой доставки.
+    `None` — правка на месте неприменима: состав медиа изменился, меняется
+    формат доставки (rich↔обычный), активного экземпляра нет, либо Telegram
+    отказал. Тогда вызывающий слой идёт обычным путём замены экземпляра (§28:
+    смена структуры — контролируемая замена), а прежний активный остаётся
+    нетронутым до подтверждённой доставки.
 
     `int` — экран, на котором остаётся автор (правка применена).
     """
@@ -8201,14 +8298,27 @@ async def _apply_in_place_change(
     text = preview.html or ""
     if photos and (text == PLACEHOLDER_TEXT or not delivery.visible_text(text)):
         text = ""
+    # ТЗ §10.2: план НОВОГО контента решает, чем править экземпляр. Rich→Rich
+    # правится на месте (`edit_rich_message`), смена формата (rich↔обычный) —
+    # путь замены экземпляра. Отказ вместимости здесь уже исключён гейтом
+    # `_finish_and_deliver`, проверка остаётся страховкой вызывающего слоя.
+    try:
+        plan = build_delivery_plan(text, photos)
+    except (AnnouncementPhotoLimitError, AnnouncementRichLimitError) as exc:
+        logger.info(
+            "Правка анонса #%s на месте невозможна: план не построен (%s).",
+            details.draft_id,
+            exc,
+        )
+        return None
     # Клавиатура управления передаётся в правку ЯВНО (§27): Bot API не
     # документирует сохранение прежней клавиатуры у `editMessageText`/
     # `editMessageCaption`, поэтому поведение не должно зависеть от его
-    # семантики. Для 0–1 фото кнопки приатачены к самому сообщению анонса —
-    # их и передаём; у альбома клавиатура живёт на отдельной панели, а
-    # элементы группы её не несут.
+    # семантики. Для 0–1 фото и Rich кнопки приатачены к самому сообщению
+    # анонса — их и передаём; у альбома клавиатура живёт на отдельной панели,
+    # а элементы группы её не несут.
     keyboard = None
-    if not delivery.needs_control_panel(len(photos)):
+    if not delivery.needs_control_panel(len(photos), plan.format.value):
         keyboard = announcement_controls.panel_keyboard(
             instance.id,
             photos_count=len(photos),
@@ -8224,6 +8334,8 @@ async def _apply_in_place_change(
         previous_text=details.publication_text,
         fingerprint=fingerprint,
         reply_markup=keyboard,
+        plan_format=plan.format.value,
+        rich_payload=plan.rich_payload,
     )
     if not edited:
         return None
@@ -8275,17 +8387,23 @@ async def _edit_active_instance_in_place(
     previous_text: str | None = None,
     fingerprint: str,
     reply_markup=None,
+    plan_format: str | None = None,
+    rich_payload: dict | None = None,
 ) -> bool:
     """
     Обновляет АКТИВНЫЙ экземпляр правкой сообщения, без новой отправки (§28).
 
-    Что и чем правится — зависит от числа фото, потому что Telegram
-    по-разному хранит текст:
+    Что и чем правится — зависит от формата доставки и числа фото:
 
+    - Rich→Rich (формат не меняется) — правка на месте `editMessageText`
+      с параметром `rich_message` (ТЗ §10.2): payload несёт и текст, и медиа;
     - 0 фото — текст живёт в сообщении: `editMessageText`;
     - 1 фото — текст в подписи единственного сообщения: `editMessageCaption`;
     - N фото — подпись альбома принадлежит ПЕРВОМУ элементу группы
       (`delivery.caption_message_id`), поэтому подпись правится по нему.
+
+    Смена формата доставки (rich↔обычный) правкой не делается: это
+    контролируемая замена экземпляра — возвращается `False` (ТЗ §10.2).
 
     Подпись правится только когда текст действительно изменился: при замене
     одного файла лишний `editMessageCaption` перерисовывал бы сообщение без
@@ -8298,8 +8416,8 @@ async def _edit_active_instance_in_place(
 
     `reply_markup` передаётся в правку содержимого явно: Bot API не
     гарантирует сохранение прежней клавиатуры, поэтому вызывающий слой
-    передаёт актуальную клавиатуру управления (0–1 фото), а для альбома —
-    `None` (кнопки живут на отдельной панели).
+    передаёт актуальную клавиатуру управления (0–1 фото и Rich), а для
+    альбома — `None` (кнопки живут на отдельной панели).
 
     `True` — правка подтверждена Telegram (в том числе «message is not
     modified»). `False` — правка не удалась: вызывающий слой обязан оставить
@@ -8308,6 +8426,27 @@ async def _edit_active_instance_in_place(
     Предусловие: число фото payload совпадает с числом фото экземпляра.
     Смена структуры (0↔1↔N) идёт путём замены экземпляра, а не правкой.
     """
+    # Rich Message правится своим методом: обычные `editMessageText`/
+    # `editMessageCaption` у него не работают. Формат обязан совпадать с обеих
+    # сторон — и у доставленного экземпляра, и у нового плана (ТЗ §10.2).
+    previous_format = getattr(instance, "delivery_format", None)
+    if previous_format == "rich" or plan_format == "rich":
+        if previous_format != plan_format or rich_payload is None:
+            logger.info(
+                "Экземпляр #%s: формат доставки меняется (%r → %r) — нужна замена.",
+                instance.id,
+                previous_format,
+                plan_format,
+            )
+            return False
+        return await _edit_rich_instance_in_place(
+            bot,
+            chat_id,
+            instance,
+            rich_payload=rich_payload,
+            fingerprint=fingerprint,
+            reply_markup=reply_markup,
+        )
     current_photos = list(photos)
     # Число фото экземпляра берётся из прежнего payload: `message_ids` у
     # текстового экземпляра тоже длина 1, поэтому по ним 0 и 1 не различить.
@@ -8391,6 +8530,60 @@ async def _edit_active_instance_in_place(
             update_instance_fingerprint(session, instance.id, fingerprint)
     except Exception as exc:  # noqa: BLE001 — правка уже в чате
         logger.warning("Отпечаток экземпляра #%s не сохранён: %s", instance.id, exc)
+    return True
+
+
+async def _edit_rich_instance_in_place(
+    bot,
+    chat_id: int,
+    instance,
+    *,
+    rich_payload: dict,
+    fingerprint: str,
+    reply_markup=None,
+) -> bool:
+    """
+    Правит доставленный Rich Message НА МЕСТЕ, без новой отправки (ТЗ §10.2).
+
+    Rich-экземпляр — ровно одно сообщение (ТЗ §5.3): правка идёт официальным
+    `editMessageText` с параметром `rich_message` вместо текста. Payload
+    несёт и HTML, и медиа, поэтому одна операция покрывает и правку текста,
+    и замену фотографий; актуальная клавиатура передаётся рядом (кнопки
+    живут на самом сообщении, отдельной панели у Rich нет).
+
+    Адреса, поколение и статус экземпляра не меняются — обновляется только
+    отпечаток содержимого. `True` — правка подтверждена Telegram (в том
+    числе «message is not modified»); `False` — Telegram отказал: вызывающий
+    слой остаётся на пути замены экземпляра, прежний пост продолжает работать.
+    """
+    message_id = delivery.caption_message_id(instance.message_ids)
+    if message_id is None:
+        return False
+    try:
+        await delivery.call_telegram(
+            lambda: edit_rich_message(
+                bot, chat_id, int(message_id), rich_payload, reply_markup
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 — решение по типу ниже
+        if delivery.is_not_modified(exc):
+            # Содержимое уже актуально: это успех, а не сбой правки.
+            logger.info("Rich-экземпляр #%s уже актуален.", instance.id)
+        else:
+            logger.warning(
+                "Rich-экземпляр #%s не обновлён на месте (%s) — "
+                "прежний остаётся рабочим.",
+                instance.id,
+                exc,
+            )
+            return False
+    try:
+        with SessionLocal() as session:
+            update_instance_fingerprint(session, instance.id, fingerprint)
+    except Exception as exc:  # noqa: BLE001 — правка уже в чате
+        logger.warning(
+            "Отпечаток rich-экземпляра #%s не сохранён: %s", instance.id, exc
+        )
     return True
 
 
@@ -8764,6 +8957,8 @@ async def _run_announcement_publication(
     # Экземпляр и его управление регистрируются после подтверждённой
     # доставки (§24): 2+ фото получают отдельную панель (§22), 0/1 — кнопки
     # на самом сообщении. Сбой учёта не отменяет уже доставленный анонс.
+    # Формат доставки — из прогресса публикации (ТЗ §11.2): его пишет store
+    # при начале отправки, значение прошло whitelist `ALLOWED_DELIVERY_FORMATS`.
     await _ensure_delivered_instance(
         context.bot,
         chat_id,
@@ -8771,6 +8966,7 @@ async def _run_announcement_publication(
         sent_ids,
         publication.photos,
         fingerprint=_delivery_fingerprint(publication.text, publication.photos),
+        format=progress.get("format"),
     )
     # U5: живой блок, который не удалось признать доставленным (нет
     # доказанной синхронизации, отказ правки/пересборки), остался в чате

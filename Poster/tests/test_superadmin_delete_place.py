@@ -644,7 +644,7 @@ class MigrationV3Tests(unittest.TestCase):
                     text("SELECT version, checksum FROM schema_migrations")
                 ).fetchall()
                 versions = [int(row[0]) for row in journal]
-                self.assertEqual(versions, [1, 2, 3], f"журнал: {versions}")
+                self.assertEqual(versions, [1, 2, 3, 4], f"журнал: {versions}")
                 # Версии 1/2 не переписаны: суммы совпадают с кодом.
                 for row, migration in zip(journal, DEFAULT_MIGRATIONS):
                     self.assertEqual(row[1], migration.checksum)

@@ -82,6 +82,7 @@ class BrickSchemaTests(BrickDatabaseTestCase):
                 (1, "baseline_1_0_0"),
                 (2, "place_photos_2_6_2"),
                 (3, "place_soft_delete"),
+            (4, "announcement_delivery_format"),
             ],
         )
         # Каталог и БД обязаны совпадать по коду и порядку: базовая версия

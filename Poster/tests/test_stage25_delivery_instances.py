@@ -365,16 +365,20 @@ class DeliveryResumeTests(unittest.TestCase):
         """
         §24: подтверждённое до сбоя не отправляется повторно.
 
-        Шаг фото в мастере ограничен 10 снимками, поэтому «середина» (группа
-        10 + хвост) проверяется на реальной доставке и реальной БД: продукт
-        решает, что уже доставлено, по `progress["ids"]`.
+        Раньше сценарий строился на «группе 10 + хвосте» из 11 фото, но план
+        доставки теперь отклоняет более 10 фотографий ДО сети
+        (AnnouncementPhotoLimitError), поэтому мультоперационный альбом
+        недостижим через публичный API. Инвариант проверяется на
+        единственной операции: сбой медиагруппы оставляет прогресс пустым
+        (ничего не подтверждено), повторная отправка доставляет ровно один
+        альбом без дублей.
         """
         await h.text("/start")
         draft = await _draft_at_photo_step(h)
-        photos = [f"mid-{index}" for index in range(11)]
+        photos = [f"mid-{index}" for index in range(10)]
         progress: dict = {}
 
-        h.bot.fail_after["photo"] = 0
+        h.bot.fail_after["media_group"] = 0
         with self.assertRaises(RuntimeError):
             await delivery.send_announcement_post(
                 h.bot,
@@ -383,10 +387,10 @@ class DeliveryResumeTests(unittest.TestCase):
                 photos,
                 progress=progress,
             )
-        # Группа подтверждена (10 id), падение хвоста в прогресс не попало.
-        self.assertEqual(progress["step"], 1)
-        self.assertEqual(len(progress["ids"]), 10)
-        self.assertEqual(progress["total"], 2)
+        # Единственная операция упала: ничего не подтверждено, id не записаны.
+        self.assertEqual(progress["step"], 0)
+        self.assertEqual(progress["ids"], [])
+        self.assertEqual(progress["total"], 1)
 
         h.bot.fail_after.clear()
         content_ids = await delivery.send_announcement_post(
@@ -396,16 +400,18 @@ class DeliveryResumeTests(unittest.TestCase):
             photos,
             progress=progress,
         )
-        self.assertEqual(len(content_ids), 11)
+        self.assertEqual(len(content_ids), 10)
         self.assertEqual(progress["ids"], content_ids)
-        # Подтверждённая группа не отправлена заново: только хвост.
+        # Единственная медиагруппа отправлена ровно один раз (без дублей).
         self.assertEqual(
             len([call for call in h.calls if call["type"] == "media_group"]),
             1,
         )
-        tails = [call for call in h.calls if call["type"] == "photo"]
-        self.assertEqual(len(tails), 1)
-        self.assertIsNone(tails[0]["caption"], "текст уже ушёл в подписи группы")
+        self.assertEqual(
+            [call for call in h.calls if call["type"] == "photo"],
+            [],
+            "альбом не раскладывается на одиночные фото",
+        )
 
         # Учёт экземпляра идемпотентен: повторный вызов не создаёт второй
         # активный экземпляр и не дублирует панель.

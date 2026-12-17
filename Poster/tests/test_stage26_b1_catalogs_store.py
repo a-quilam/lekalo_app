@@ -87,13 +87,14 @@ class BaselineCatalogsTests(unittest.TestCase):
 
     def test_latest_version_is_baseline(self) -> None:
         # Poster 2.6.2: базовая версия 1.0.0 + добавочная миграция 2.
-        self.assertEqual(LATEST_VERSION, 3)
+        self.assertEqual(LATEST_VERSION, 4)
         self.assertEqual(
             [(m.version, m.name) for m in DEFAULT_MIGRATIONS],
             [
                 (1, "baseline_1_0_0"),
                 (2, "place_photos_2_6_2"),
                 (3, "place_soft_delete"),
+            (4, "announcement_delivery_format"),
             ],
         )
 
@@ -105,6 +106,7 @@ class BaselineCatalogsTests(unittest.TestCase):
                 (1, "baseline_1_0_0"),
                 (2, "place_photos_2_6_2"),
                 (3, "place_soft_delete"),
+            (4, "announcement_delivery_format"),
             ],
         )
         tables = table_names(self.path)

@@ -165,8 +165,8 @@ class BaselineContractTests(_TempDatabase):
 
     def test_baseline_first_then_new_versions(self) -> None:
         # Poster 2.6.2: базовая версия остаётся первой, новые — добавочные.
-        self.assertEqual(LATEST_VERSION, 3)
-        self.assertEqual(len(DEFAULT_MIGRATIONS), 3)
+        self.assertEqual(LATEST_VERSION, 4)
+        self.assertEqual(len(DEFAULT_MIGRATIONS), 4)
         baseline = DEFAULT_MIGRATIONS[0]
         self.assertEqual(baseline.version, 1)
         self.assertEqual(baseline.name, BASELINE_NAME)
@@ -236,14 +236,15 @@ class BaselineContractTests(_TempDatabase):
 
         self.assertEqual(
             journal(self.path),
-            [(1, BASELINE_NAME), (2, "place_photos_2_6_2"), (3, "place_soft_delete")],
+            [(1, BASELINE_NAME), (2, "place_photos_2_6_2"), (3, "place_soft_delete"),
+             (4, "announcement_delivery_format")],
         )
 
     def test_journal_keeps_baseline_first(self) -> None:
         run_migrations(self.engine)
         rows = journal(self.path)
         # Poster 2.6.2: журнал — базовая версия + добавочная миграция 2.
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
         version, name = rows[0]
         self.assertEqual(version, 1)
         self.assertEqual(name, BASELINE_NAME)
@@ -440,7 +441,7 @@ class BaselineSeedTests(_TempDatabase):
         after = bricks(self.path)
         self.assertEqual(len(after), 13)
         self.assertEqual(after, before)
-        self.assertEqual(len(journal(self.path)), 3)
+        self.assertEqual(len(journal(self.path)), 4)
 
     def test_owner_edit_survives_reinit(self) -> None:
         """Правка владельца описания не откатывается повторной инициализацией."""
@@ -524,7 +525,7 @@ class BaselineDataSafetyTests(_TempDatabase):
             ('{"screen": 1}',),
         )
         self.assertEqual(scalar(self.path, "SELECT count(*) FROM bricks"), (13,))
-        self.assertEqual(len(journal(self.path)), 3)
+        self.assertEqual(len(journal(self.path)), 4)
 
 
 # —— несовместимость --------------------------------------------------------
@@ -548,19 +549,19 @@ class BaselineIncompatibilityTests(_TempDatabase):
 
     def test_future_version_is_incompatible(self) -> None:
         """Журнал с версией вне списка кода (будущая схема) отвергается."""
-        self._insert_journal(4, "future_schema")
+        self._insert_journal(5, "future_schema")
         with self.assertRaises(IncompatibleSchemaError) as caught:
             run_migrations(self.engine)
-        self.assertIn("4", str(caught.exception))
+        self.assertIn("5", str(caught.exception))
         self.assertEqual(scalar(self.path, "SELECT count(*) FROM bricks"), (13,))
 
     def test_gap_in_journal_is_incompatible(self) -> None:
         """Разрыв журнала (версия без предшествующих) — тоже несовместимость."""
-        self._insert_journal(4, "future_schema")
+        self._insert_journal(5, "future_schema")
         with self.assertRaises(IncompatibleSchemaError) as caught:
             run_migrations(self.engine)
-        # Вершина кода — 3, поэтому версия 4 не только разрыв, но и чужая.
-        self.assertIn("4", str(caught.exception))
+        # Вершина кода — 4, поэтому версия 5 не только разрыв, но и чужая.
+        self.assertIn("5", str(caught.exception))
         self.assertIn("неизвестн", str(caught.exception).lower())
 
     def test_edited_baseline_is_incompatible(self) -> None:
@@ -597,7 +598,8 @@ class BaselineIncompatibilityTests(_TempDatabase):
         )
         self.assertEqual(
             journal(self.path),
-            [(1, BASELINE_NAME), (2, "place_photos_2_6_2"), (3, "place_soft_delete")],
+            [(1, BASELINE_NAME), (2, "place_photos_2_6_2"), (3, "place_soft_delete"),
+             (4, "announcement_delivery_format")],
         )
 
     def test_real_database_is_not_touched(self) -> None:
@@ -738,7 +740,8 @@ class MigrationMechanismInvariantsTests(_TempDatabase):
 
         self.assertEqual(
             journal(self.path),
-            [(1, BASELINE_NAME), (2, "place_photos_2_6_2"), (3, "place_soft_delete")],
+            [(1, BASELINE_NAME), (2, "place_photos_2_6_2"), (3, "place_soft_delete"),
+             (4, "announcement_delivery_format")],
         )
         self.assertEqual(scalar(self.path, "SELECT count(*) FROM bricks"), (13,))
         self.assertEqual(

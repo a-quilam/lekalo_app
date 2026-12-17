@@ -99,13 +99,14 @@ class BaselineInstancesTests(unittest.TestCase):
     def test_fresh_install_has_instances_table(self) -> None:
         self.assertEqual(self.migrate(), LATEST_VERSION)
         # Poster 2.6.2: базовая версия 1.0.0 + добавочная миграция 2.
-        self.assertEqual(LATEST_VERSION, 3)
+        self.assertEqual(LATEST_VERSION, 4)
         self.assertEqual(
             _journal(self.path),
             [
                 (1, "baseline_1_0_0"),
                 (2, "place_photos_2_6_2"),
                 (3, "place_soft_delete"),
+            (4, "announcement_delivery_format"),
             ],
         )
         columns = {
@@ -123,6 +124,7 @@ class BaselineInstancesTests(unittest.TestCase):
                 "generation": ("INTEGER", 1, "1"),
                 "status": ("TEXT", 1, "'active'"),
                 "fingerprint": ("TEXT", 0, None),
+                "delivery_format": ("TEXT", 0, None),
                 "created_at": ("DATETIME", 1, None),
             },
         )

@@ -996,16 +996,17 @@ class MigrationIdempotencyTests(_StandardTemplateCase):
         )
 
     def test_clean_database_applies_baseline_once(self) -> None:
-        # Базовая версия 1.0.0 + миграция 2 + миграция 3 (мягкое удаление).
-        self.assertEqual(self.migrations_applied, 3)
+        # Базовая версия 1.0.0 + миграции 2–4 (2 — фото площадей, 3 — мягкое
+        # удаление площадки, 4 — формат доставки анонсов).
+        self.assertEqual(self.migrations_applied, 4)
         self.assertEqual(
-            LATEST_VERSION, 3, "последняя версия схемы — мягкое удаление площадки"
+            LATEST_VERSION, 4, "последняя версия схемы — формат доставки анонсов"
         )
-        self.assertEqual(self._journal(), [1, 2, 3])
+        self.assertEqual(self._journal(), [1, 2, 3, 4])
 
         # Повторный запуск на уже мигрированной базе ничего не добавляет.
-        self.assertEqual(run_migrations(self.engine), 3)
-        self.assertEqual(self._journal(), [1, 2, 3])
+        self.assertEqual(run_migrations(self.engine), 4)
+        self.assertEqual(self._journal(), [1, 2, 3, 4])
 
     def _count(self, model: type) -> int:
         return int(self.session.scalar(select(func.count()).select_from(model)) or 0)

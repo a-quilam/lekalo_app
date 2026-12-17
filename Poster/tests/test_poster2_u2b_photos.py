@@ -442,7 +442,7 @@ class PhotoLimitOnStepTests(unittest.TestCase):
     f"интеграционное окружение недоступно: {INTEGRATION_IMPORT_ERROR}",
 )
 class TextLimitTests(unittest.TestCase):
-    """Лимиты 4096 без фото и 1024 с фото не изменились."""
+    """Пороги 4096/1024 — переключение формата, а не отказ (ТЗ §2.1)."""
 
     LONG_VALUE = "Длинный текст анонса " * 150  # ~3150 символов
 
@@ -460,22 +460,21 @@ class TextLimitTests(unittest.TestCase):
         self.assertLessEqual(len(stored.publication_text or ""), 4096)
 
     @scenario_test
-    async def test_same_text_with_photo_hits_caption_limit(self, h) -> None:
+    async def test_same_text_with_photo_is_delivered_as_rich(self, h) -> None:
+        """ТЗ §2.1: текст больше подписи (1024) с фото — Rich Message."""
         await h.text("/start")
         await _to_photo_step(h, content="[main]", value=self.LONG_VALUE)
         draft = _latest_draft(h)
 
-        photo_update = await h.photo("limit-photo")
-        screen = h.screen_text()
-        cat.assert_shows(self, screen, "wizard.length_refusal.not_pomeschaetsya")
-        cat.assert_shows(
-            self, screen, "wizard.length_refusal.not_pomeschaetsya", limit=1024
-        )
+        await h.photo("limit-photo")
 
         stored = _details(h, draft.id)
-        self.assertIsNone(stored.publication_status, "превышение не отправляется")
+        self.assertEqual(stored.publication_status, "sent", "длинный текст доставлен")
         self.assertEqual(stored.photos, ("limit-photo",))
-        self.assertNotIn(photo_update.message.message_id, h.deleted_ids())
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
+        rich = [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id]
+        self.assertEqual(len(rich), 1, "Rich Message отправлен один раз")
+        self.assertEqual(stored.delivered_message_ids, (rich[0]["message_id"],))
 
     @scenario_test
     async def test_short_text_with_photo_is_delivered_as_caption(self, h) -> None:
@@ -591,41 +590,30 @@ class LiveBlockPhotoCompositionTests(unittest.TestCase):
     async def test_second_photo_with_same_segments_reaches_delivered_post(
         self, h
     ) -> None:
-        await h.text("/start")
-        await _to_photo_step(h, content="[main]", value=self.LONG_VALUE)
-        draft = _latest_draft(h)
-        await h.photo("F-1")
-        # 2.5.3 §7: превышение лимита — короткая ошибка, экрана восстановления
-        # нет; фото остаётся в черновике.
-        cat.assert_shows(
-            self,
-            h.screen_text(),
-            "wizard.length_refusal.not_pomeschaetsya",
-            "нет отказа",
-        )
-        self.assertIsNone(_details(h, draft.id).publication_status)
+        """Второе фото при том же числе сегментов доходит до доставленного поста."""
+        import announcement_controls as controls
+        from tests.test_stage25_delivery_instances import _only_active
 
-        # Мои анонсы → открыть → Фотографии; снимок приходит обычным
-        # сообщением (2.5.3 §6: кнопки «📥 Добавить фото» больше нет).
-        await h.callback("main_menu")
-        await h.callback("my_announcements")
-        await h.callback(f"aw_open:{draft.id}")
-        await h.callback(_callback(h, "aw_photos"))
+        await h.text("/start")
+        await _to_photo_step(h, content="[main]", value="Коротко")
+        draft = _latest_draft(h)
+        # Первое фото — автофинал: доставленный пост с одним снимком.
+        await h.photo("F-1")
+        stored = _details(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        self.assertEqual(stored.publication_photos, ("F-1",))
+
+        # Фотографии доставленного анонса правятся через его управление.
+        instance = _only_active(h, draft.id)
+        await h.callback(controls.panel_callback(controls.ACTION_PHOTOS, instance.id))
+        # Снимок приходит обычным сообщением: H3 применяет его сразу.
         await h.photo("F-2")
         self.assertEqual(
             _details(h, draft.id).photos,
             ("F-1", "F-2"),
             "второе фото не сохранено",
         )
-        self.assertIsNone(_details(h, draft.id).publication_status)
-
-        # Сокращение текста доводит до шага фото: автофинала больше нет.
-        await h.callback(_callback(h, "aw_photo_back"))
-        await h.text("Коротко")
-        self.assertIn(PHOTO_STEP_TITLE, h.screen_text(), "ожидался шаг фото")
-        await h.callback(_callback(h, "aw_photo_none"))
-        _published(h)
-
+        # Состав медиа изменился (1→2): контролируемая замена экземпляра.
         stored = _details(h, draft.id)
         self.assertEqual(stored.publication_status, "sent")
         self.assertEqual(stored.publication_photos, ("F-1", "F-2"))
@@ -647,14 +635,11 @@ class LiveBlockPhotoCompositionTests(unittest.TestCase):
         await h.text("/start")
         await _to_photo_step(h, content="[main]", value=self.LONG_VALUE)
         draft = _latest_draft(h)
+        # 3150 символов с фото — Rich Message (ТЗ §2.1): доставлен, не отказ.
         await h.photo("F-1")
-        cat.assert_shows(
-            self,
-            h.screen_text(),
-            "wizard.length_refusal.not_pomeschaetsya",
-            "ожидался проблемный экран",
-        )
         details = _details(h, draft.id)
+        self.assertEqual(details.publication_status, "sent")
+        self.assertEqual(details.publication_progress.get("format"), "rich")
         self.assertEqual(details.photos, ("F-1",))
 
         # Первый медиаблок: один сегмент, в нём ровно F-1.

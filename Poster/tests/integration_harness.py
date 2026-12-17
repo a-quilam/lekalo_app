@@ -133,6 +133,11 @@ class FakeBot:
         # reply_markup); в общий журнал `calls` они тоже попадают, чтобы
         # проверять порядок вызовов Telegram API.
         self.rich_records: list[dict[str, Any]] = []
+        # ТЗ §10.2 (W5): правки доставленного Rich Message — только вызовы
+        # editMessageText с параметром `rich_message` (chat_id, message_id,
+        # rich_message, reply_markup). Отдельный список: тесты различают
+        # отправку и правку Rich Message.
+        self.rich_edit_records: list[dict[str, Any]] = []
 
     def _markup_signature(self, markup: Any) -> Any:
         """Сравнимая подпись клавиатуры (для детекции идентичного edit'а)."""
@@ -266,21 +271,63 @@ class FakeBot:
         **kwargs: Any,
     ) -> Any:
         """
-        Произвольный эндпоинт Bot API (Poster 2.5 §50–51, §61).
+        Произвольный эндпоинт Bot API (Poster 2.5 §50–51, §61, ТЗ §10.2).
 
-        Rich Message идёт через настоящий `rich_message.send_rich_message`,
-        который зовёт `Bot.do_api_request`. FakeBot эмулирует ОДИН новый
-        метод — `sendRichMessage`: запись попадает и в общий журнал `calls`
-        (порядок вызовов), и в отдельный `rich_records`, поэтому тесты
-        различают `sendMessage` и `sendRichMessage` (§54, §61).
+        Rich Message идёт через настоящий `rich_message.send_rich_message` /
+        `rich_message.edit_rich_message`, которые зовут `Bot.do_api_request`.
+        FakeBot эмулирует ДВА новых метода — `sendRichMessage` (запись в
+        `rich_records`) и `editMessageText` с параметром `rich_message`
+        (запись в `rich_edit_records`); оба попадают и в общий журнал
+        `calls`, поэтому тесты различают `sendMessage` и Rich-вызовы
+        (§54, §61).
 
         Ответ — как у настоящего PTB с `return_type=Message`: готовый
-        `telegram.Message`. Вид содержимого помечается "rich": Telegram не
-        даёт править Rich Message как обычный текст.
+        `telegram.Message` (правка при «not modified» — True, как в Bot API
+        без ответа сообщением). Вид содержимого помечается "rich": Telegram
+        не даёт править Rich Message как обычный текст.
         """
+        data = dict(api_kwargs or {})
+        if endpoint == "editMessageText":
+            injected = any(
+                "edit_message" in container
+                for container in (self.fail_types, self.errors_by_type, self.fail_after)
+            )
+            if data.get("rich_message") is None:
+                raise ValueError(
+                    "FakeBot: editMessageText поддерживается только "
+                    "с параметром rich_message"
+                )
+            record = self._record("rich_edit_message", (), data)
+            key = (
+                int(data.get("chat_id") or 0),
+                int(data.get("message_id") or 0),
+            )
+            current = self._message_content.get(key)
+            proposed = (
+                repr(data.get("rich_message")),
+                self._markup_signature(data.get("reply_markup")),
+            )
+            if (
+                not injected
+                and current is not None
+                and current[0] == "rich"
+                and current[1:] == proposed
+            ):
+                # Реализм Bot API: идентичная правка — BadRequest, а не успех.
+                raise BadRequest("Message is not modified")
+            self._message_content[key] = ("rich", *proposed)
+            self.rich_edit_records.append(
+                {
+                    "type": "rich_edit_message",
+                    "chat_id": data.get("chat_id"),
+                    "message_id": data.get("message_id"),
+                    "rich_message": data.get("rich_message"),
+                    "reply_markup": data.get("reply_markup"),
+                }
+            )
+            return True
         if endpoint != "sendRichMessage":
             raise ValueError(f"FakeBot: неожиданный эндпоинт {endpoint!r}")
-        data = dict(api_kwargs or {})
         record = self._record("rich_message", (), data)
         message = self._make_message({"chat_id": data.get("chat_id"), "text": None})
         self.call_message_ids[id(record)] = (message.message_id,)

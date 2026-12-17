@@ -11,7 +11,9 @@ Telegram не используются.
 Что закрепляется (по пунктам задания):
 
 C. Анонс без фото, готовый. Правка поля «Описание» текстом, после которого
-   весь итоговый анонс больше 4096 символов:
+   итоговый анонс не помещается даже в Rich Message (ТЗ §14: отказ — только
+   вместимость расширенного формата, пороги 4096/1024 — переключение
+   формата, а не ошибка):
    1) текст анонса и его сообщение не изменились;
    2) введённый текст сохранён целиком как незавершённая правка;
    3) сообщение пользователя с длинным текстом осталось в чате;
@@ -21,22 +23,24 @@ C. Анонс без фото, готовый. Правка поля «Опис�
       (стиль danger в сериализации); никаких «Назад», «Пропустить»,
       «Обновить», «Обзор анонса», «Описание — 800», «Изменить другое поле»,
       «Без фотографий»;
-   6) ошибка короткая, называет лимит 4096 и говорит, что данные сохранены.
+   6) ошибка короткая, называет причину вместимости и говорит, что данные
+      сохранены.
    C-исправление: подходящий текст применяется сразу, возвращается список
    полей, кнопок «Применить/Сохранить» нет.
    C-рестарт: незавершённая правка переживает рестарт службы, но анонс в
    Telegram остаётся прежним; короткий текст после рестарта применяется.
-D. Анонс с одним фото. Подпись больше 1024: опубликованное сообщение
+D. Анонс с одним фото. Подпись больше Rich-ёмкости: опубликованное сообщение
    (текст/фото/message_id) не изменилось, правка сохранена и переживает
-   рестарт, сообщение пользователя не удалено, клавиатура ошибки та же,
-   лимит 1024 назван; исправление даёт РОВНО один `editMessageCaption` и не
-   создаёт новой управляющей панели.
+   рестарт, сообщение пользователя не удалено, клавиатура ошибки та же;
+   исправление даёт РОВНО один `editMessageCaption` и не создаёт новой
+   управляющей панели.
 E. «Отменить» возвращает только это поле к опубликованному значению, не
    трогает другие поля, не публикует заново, возвращает актуальный список
    полей; повторное и позднее нажатие старого callback ничего не откатывает.
 Гонка: после успешного сохранения поздний callback старого экрана ошибки не
    отменяет новое значение.
-Границы: ровно 4096 (и 1024 для подписи) проходят, на единицу больше — нет.
+Границы: ровно Rich-ёмкость доставляется (расширенным форматом), на единицу
+   больше — отказ.
 
 Запуск из каталога Poster:
     .venv/bin/python -m unittest tests.test_stage254_acceptance_cd -v
@@ -85,8 +89,10 @@ except Exception as exc:  # noqa: BLE001 — причина попадает в 
 PHOTOS_TITLE = tr("wizard.photos.title")
 HINT = "⏳ Ожидаю текст короче"
 CANCEL = "Отменить"
-TEXT_LIMIT = 4096
-CAPTION_LIMIT = 1024
+# ТЗ §14: пороги 4096/1024 — условие переключения формата, а отказ приходит
+# только при превышении вместимости Rich Message (кодовые точки видимого
+# текста; метрика `announcement_format.RICH_TEXT_LIMIT`).
+RICH_TEXT_LIMIT = 32768
 
 OLD_DESCRIPTION = "Старое описание"
 OLD_SUBTITLE = "Подзаголовок"
@@ -96,8 +102,8 @@ MIDDLE_DESCRIPTION = "Среднее описание"
 SHORT_CAPTION = "Короткая подпись"
 
 # Значения с запасом: шаблонная обвязка («Строка 0: ») не решает исход.
-LONG_TEXT = "а" * 4200
-LONG_CAPTION = "б" * 1100
+LONG_TEXT = "а" * 33000
+LONG_CAPTION = "б" * 33000
 
 # Кнопки, которых на экране ошибки длины быть не должно (§3).
 FORBIDDEN_LABELS = (
@@ -190,12 +196,26 @@ def _control_keyboards(h) -> dict[int, list[str]]:
     return found
 
 
-def _limit_notices(h, limit: int) -> list[str]:
-    """Сообщения автора про превышение с названным лимитом."""
+def _capacity_notices(h) -> list[str]:
+    """Сообщения автора про отказ вместимости Rich Message (ТЗ §14).
+
+    Смотрит во все записанные тексты (ответы, реплики, экраны, посты):
+    у rich-экземпляра причина уходит обычным сообщением и может быть
+    позже убрана уборщиком служебных сообщений.
+    """
+    from tests.integration_harness import call_text
+
     out: list[str] = []
-    for text in h.reply_texts() + h.answer_texts():
+    for call in h.calls:
+        value = call_text(call)
+        if not isinstance(value, str):
+            continue
+        low = value.lower()
+        if "не помещается" in low and "текст" in low:
+            out.append(value)
+    for text in h.answer_texts():
         low = text.lower()
-        if str(limit) in text and "текст" in low:
+        if "не помещается" in low and "текст" in low:
             out.append(text)
     return out
 
@@ -318,23 +338,22 @@ class NoPhotoLengthErrorTests(unittest.TestCase):
 
         user_message = await h.text(LONG_TEXT)
 
-        # (4)(6) Короткая причина: лимит 4096 назван, данные сохранены,
-        # про фотографии речи нет.
-        notices = _limit_notices(h, TEXT_LIMIT)
-        self.assertTrue(notices, f"нет ошибки с лимитом: {h.reply_texts()}")
+        # (4)(6) Короткая причина: названа вместимость Rich Message, данные
+        # сохранены, про фотографии речи нет.
+        notices = _capacity_notices(h)
+        self.assertTrue(notices, f"нет ошибки вместимости: {h.reply_texts()}")
         notice = notices[-1]
-        # Отказ по длине — строка каталога правки доставленного анонса:
-        # она называет лимит и сообщает, что анонс не изменился. Полнота
-        # сохранённого ввода проверяется ниже (`_field_value`).
+        # Отказ вместимости — строка каталога правки доставленного анонса:
+        # она сообщает, что анонс не обновлён. Полнота сохранённого ввода
+        # проверяется ниже (`_field_value`).
         cat.assert_shows(
             self,
             notice,
             "wizard.length_refusal.edit_not_applied",
-            limit=TEXT_LIMIT,
         )
         low = notice.lower()
         self.assertIn(
-            "не изменился", low, f"не сказано, что анонс не изменён: {notice!r}"
+            "не обновлён", low, f"не сказано, что анонс не изменён: {notice!r}"
         )
         self.assertNotIn("фот", low, f"без фото упомянуты фото: {notice!r}")
         self.assertLess(len(notice), 400, "причина слишком длинная")
@@ -454,49 +473,55 @@ class NoPhotoLengthErrorTests(unittest.TestCase):
 
     @scenario_test
     async def test_c4_exact_limit_passes_one_character_over_fails(self, h) -> None:
+        """Граница ТЗ §14: ровно Rich-ёмкость доставляется, +1 символ — отказ."""
         await h.text("/start")
-        draft, bricks = await _delivered(h, photos=0)
+        draft, _bricks = await _delivered(h, photos=0)
         active = _only_active(h, draft.id)
-        message_id = _message_id(h, draft.id)
         await _open_description(h, active.id)
-        await h.text(LONG_TEXT)
 
-        notice = _limit_notices(h, TEXT_LIMIT)[-1]
-        match = re.search(r"(\d+)\s+символ", notice)
-        self.assertIsNotNone(match, f"в ошибке нет числа символов: {notice!r}")
-        assert match is not None
-        total = int(match.group(1))
-        excess = total - TEXT_LIMIT
-        self.assertGreater(excess, 0, "ошибка показана без превышения лимита")
+        # Ровно вместимость: итоговый текст 32768 кодовых точек.
+        wrapper = len(CONTENT.replace("[f0]", "").replace("[f1]", "")) + len(
+            OLD_SUBTITLE
+        )
+        fit = "а" * (RICH_TEXT_LIMIT - wrapper)
+        await h.text(fit)
 
-        # Ровно предел — применяется.
-        boundary = LONG_TEXT[: len(LONG_TEXT) - excess]
-        await h.text(boundary)
         stored = _stored(h, draft.id)
         self.assertEqual(
             len(stored.publication_text),
-            TEXT_LIMIT,
-            "ровно 4096 символов не применились",
+            RICH_TEXT_LIMIT,
+            "ровно Rich-ёмкость не применилась",
         )
-        self.assertIn(boundary, stored.publication_text)
+        self.assertIn(fit, stored.publication_text)
+        # 32768 > 4096 — это формат RICH: замена экземпляра с Rich Message.
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
+        rich = [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id]
         self.assertEqual(
-            h.bot.content_text(h.chat_id, message_id),
-            stored.publication_text,
-            "анонс не обновлён",
+            stored.delivered_message_ids,
+            (rich[-1]["message_id"],),
+            "итог не доставлен Rich Message",
         )
 
-        # На единицу больше — снова экран ошибки, анонс не меняется.
-        await _open_description(h, active.id)
+        # На единицу больше — экран отказа, анонс не меняется.
+        rich_count = len(rich)
+        active = _only_active(h, draft.id)
         before = _stored(h, draft.id).publication_text
+        message_id = int(active.message_ids[0])
+        await _open_description(h, active.id)
         start = len(h.calls)
-        await h.text(boundary + "Я")
+        await h.text(fit + "Я")
         self.assertEqual(_stored(h, draft.id).publication_text, before)
-        self.assertTrue(_limit_notices(h, TEXT_LIMIT), "нет ошибки на 4097 символов")
+        self.assertTrue(_capacity_notices(h), "нет ошибки при превышении ёмкости")
         _assert_error_keyboard(self, h, message_id)
+        self.assertEqual(
+            len([r for r in h.bot.rich_records if r["chat_id"] == h.chat_id]),
+            rich_count,
+            "превышение ёмкости не должно доставлять Rich Message",
+        )
         self.assertEqual(
             [c["type"] for c in _created_since(h, start)],
             ["message"],
-            "на ошибке появилось лишнее сообщение",
+            "на ошибке появилась только причина, без экрана",
         )
 
     @scenario_test
@@ -524,7 +549,7 @@ class NoPhotoLengthErrorTests(unittest.TestCase):
         self.assertEqual(
             h.bot.content_text(h.chat_id, message_id), published, "пост изменён"
         )
-        self.assertTrue(_limit_notices(h, TEXT_LIMIT), "автор не увидел причину")
+        self.assertTrue(_capacity_notices(h), "автор не увидел причину")
         # Место управления одно: клавиатура анонса осталась прежней.
         self.assertEqual(len(_control_keyboards(h)), 1, _control_keyboards(h))
 
@@ -555,14 +580,13 @@ class CaptionLengthTests(unittest.TestCase):
         start = len(h.calls)
         user_message = await h.text(LONG_CAPTION)
 
-        notices = _limit_notices(h, CAPTION_LIMIT)
-        self.assertTrue(notices, f"нет ошибки с лимитом 1024: {h.reply_texts()}")
+        notices = _capacity_notices(h)
+        self.assertTrue(notices, f"нет ошибки вместимости: {h.reply_texts()}")
         notice = notices[-1]
         cat.assert_shows(
             self,
             notice,
             "wizard.length_refusal.edit_not_applied",
-            limit=CAPTION_LIMIT,
         )
         self.assertLess(len(notice), 400, "причина слишком длинная")
 
@@ -713,8 +737,7 @@ class MediaGroupLengthErrorTests(unittest.TestCase):
             self,
             panel_text,
             "wizard.length_refusal.edit_not_applied",
-            msg="лимит не назван в панели",
-            limit=CAPTION_LIMIT,
+            msg="причина вместимости не названа в панели",
         )
         # Ровно две кнопки у панели.
         _assert_error_keyboard(self, h, panel_id)
@@ -1034,7 +1057,7 @@ class BrokenStateTests(unittest.TestCase):
         self.assertEqual(
             h.bot.content_text(h.chat_id, message_id), published, "пост изменён"
         )
-        self.assertTrue(_limit_notices(h, TEXT_LIMIT), "причина не показана")
+        self.assertTrue(_capacity_notices(h), "причина не показана")
         self.assertEqual(len(_control_keyboards(h)), 1, _control_keyboards(h))
 
     @scenario_test

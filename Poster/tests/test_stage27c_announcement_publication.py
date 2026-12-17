@@ -219,7 +219,7 @@ class AnnouncementPublicationServiceTests(AnnouncementPublicationTestCase):
         )
         self.assertIn("СТАРЫЙ ТЕКСТ", publication.text)
         self.assertEqual(publication.photos, ("photo-1",))
-        self.assertEqual(publication.progress, {})
+        self.assertEqual(publication.progress, {"format": "photo"})
         self.assertIsNotNone(publication.draft.publication_started_at)
 
         # Исходный шаблон можно менять, но замороженный payload — нет.

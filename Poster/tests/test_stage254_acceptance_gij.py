@@ -123,8 +123,9 @@ PHOTOS_TITLE = tr("wizard.photos.title")
 GONE_TEXT = "больше не хранится"
 HINT_LABEL = "⏳ Ожидаю текст короче"
 CANCEL_LABEL = "Отменить"
-TEXT_LIMIT = 4096
-LONG_TEXT = "а" * 4200
+# ТЗ §14: отказ — только при превышении вместимости Rich Message
+# (пороги 4096/1024 — переключение формата, а не ошибка).
+LONG_TEXT = "а" * 33000
 
 # Виды вызовов, создающих НОВОЕ сообщение бота в чате.
 CREATE_TYPES = frozenset({"message", "photo", "media_group", "rich_message"})
@@ -802,10 +803,10 @@ class EndToEndRouteTests(unittest.TestCase):
         since = len(h.calls)
         await h.text(LONG_TEXT)
 
-        # Отказ по длине — строка каталога `wizard.length_refusal.*` с лимитом.
+        # Отказ вместимости — строка каталога `wizard.length_refusal.*`.
         refusals = [text for text in h.reply_texts() if cat.length_refusal(text)]
         self.assertTrue(refusals, f"нет причины отказа: {h.reply_texts()[-2:]}")
-        cat.assert_length_refusal(self, refusals[-1], TEXT_LIMIT)
+        cat.assert_length_refusal(self, refusals[-1])
         self.assertEqual(_created(h, since), 1, "лишние сообщения интерфейса")
 
         rows = _markup_rows(h, message_id)

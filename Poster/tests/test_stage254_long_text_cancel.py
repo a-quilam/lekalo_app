@@ -8,12 +8,14 @@ Poster 2.5.4 §3 — длинный текст и отмена незаверш�
 
 Что закрепляется:
 
-C. Без фото (>4096). Правка поля доставленного анонса непоместившимся
+C. Без фото (не помещается в Rich Message, ТЗ §14). Правка поля
+   доставленного анонса непоместившимся
    текстом: анонс и его сообщение целы, текст сохранён как незавершённая
    правка, сообщение пользователя не удалено, на управлении РОВНО две кнопки
    (неактивная подсказка «⏳ Ожидаю текст короче» + «Отменить»), лимит назван
    числом и про фотографии не упоминается (их нет).
-D. Одно фото (подпись >1024). Опубликованный анонс не изменился, правка
+D. Одно фото (не помещается в Rich Message). Опубликованный анонс не
+   изменился, правка
    пережила рестарт службы, а исправление применилось РОВНО одним
    `editMessageCaption`; второй панели не появилось.
 D2. Медиагруппа (2+ фото). Экран ошибки рисуется в ЕДИНСТВЕННОЙ панели
@@ -24,7 +26,8 @@ E. «Отменить» возвращает прежнее значение п�
    безопасно: новое значение не откатывается.
 Гонка: поздний callback старой отмены после успешного сохранения ничего не
    пишет (ревизия/отметка правки уже не совпадают).
-Лимиты: 4096/1024 считаются по ВИДИМОМУ тексту после разбора разметки.
+Лимит: вместимость Rich Message (32768 кодовых точек видимого текста
+   после разбора разметки); пороги 4096/1024 — переключение формата.
 
 Запуск из каталога Poster:
     .venv/bin/python -m unittest tests.test_stage254_long_text_cancel -v
@@ -84,10 +87,11 @@ OLD_DESCRIPTION = "Старое описание"
 SECOND_VALUE = "Подзаголовок"
 FIXED_DESCRIPTION = "Исправленное описание"
 
-# 4096 — предел текста без фото, 1024 — подписи к фото. Значения берутся с
-# запасом, чтобы шаблонная обвязка («Строка 0: ») не решала исход.
-LONG_NO_PHOTO = "а" * 4200
-LONG_CAPTION = "б" * 1100
+# ТЗ §14: отказ — только при превышении вместимости Rich Message.
+# Значения берутся с запасом, чтобы шаблонная обвязка («Строка 0: »)
+# не решала исход.
+LONG_NO_PHOTO = "а" * 33000
+LONG_CAPTION = "б" * 33000
 
 
 # --- помощники -------------------------------------------------------------
@@ -202,7 +206,6 @@ class LongTextWithoutPhotosTests(unittest.TestCase):
             shown,
             "wizard.length_refusal.edit_not_applied",
             f"нет ошибки длины: {h.reply_texts()}",
-            limit=ANNOUNCEMENT_TEXT_LIMIT,
         )
         self.assertNotIn("фото", shown.lower(), "без фото про фото не пишем")
 
@@ -308,7 +311,7 @@ class PendingLongEditMessageTests(unittest.TestCase):
         shown = "\n".join(text for text in h.answer_texts() if cat.length_refusal(text))
         self.assertTrue(shown, f"нет причины: {h.answer_texts()}")
         # Совет общий: лимит назван, но подсказки про фото нет.
-        cat.assert_length_refusal(self, shown, ANNOUNCEMENT_TEXT_LIMIT)
+        cat.assert_length_refusal(self, shown)
         low = shown.lower()
         self.assertNotIn("фото", low, f"совет про фото без фото: {shown!r}")
         self.assertNotIn("уберите", low, f"постороннее действие в совете: {shown!r}")
@@ -347,7 +350,6 @@ class LongCaptionWithPhotoTests(unittest.TestCase):
             self,
             shown,
             "wizard.length_refusal.edit_not_applied",
-            limit=ANNOUNCEMENT_CAPTION_LIMIT,
         )
         stored = _stored(h, draft.id)
         self.assertEqual(stored.publication_text, published, "подпись изменилась")
@@ -434,7 +436,6 @@ class LongCaptionInMediaGroupTests(unittest.TestCase):
             self,
             h.bot.content_text(h.chat_id, panel_id) or "",
             "wizard.length_refusal.edit_not_applied",
-            limit=ANNOUNCEMENT_CAPTION_LIMIT,
         )
         rows = _error_keyboard(h, panel_id)
         self.assertEqual(len(rows), 2, rows)

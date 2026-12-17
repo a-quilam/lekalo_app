@@ -176,25 +176,20 @@ class DeliveryUnitsTests(unittest.TestCase):
         self.assertEqual(again, ids)
         self.assertEqual(bot.calls, [])
 
-    def test_eleven_photos_are_group_with_caption_then_photo_tail(self) -> None:
-        """11 фото: группа 10 (caption у ПЕРВОГО) + хвост sendPhoto без текста."""
+    def test_eleven_photos_are_refused_before_network(self) -> None:
+        """ТЗ §2.1/§14: больше десяти фото доставить нельзя — отказ ДО сети."""
+        from announcement_format import (
+            ANNOUNCEMENT_PHOTO_LIMIT,
+            AnnouncementPhotoLimitError,
+        )
+
         bot = StubBot()
-        photos = [f"p{index}" for index in range(11)]
-        markup = object()
-        _run(send_announcement_post(bot, 777, "Анонс", photos, reply_markup=markup))
-        self.assertEqual(
-            [c["type"] for c in bot.calls],
-            ["media_group", "photo"],
-            "sendMediaGroup не принимает группу из одного элемента",
-        )
-        self.assertEqual(_captions(bot.calls[0]), ["Анонс"] + [None] * 9)
-        self.assertEqual(bot.calls[1]["photo"], "p10")
-        self.assertIsNone(
-            bot.calls[1]["caption"], "текст уже доставлен первым элементом группы"
-        )
-        self.assertIsNone(
-            bot.calls[1]["reply_markup"], "клавиатуру несёт панель, а не хвост"
-        )
+        photos = [f"p{index}" for index in range(ANNOUNCEMENT_PHOTO_LIMIT + 1)]
+        with self.assertRaises(AnnouncementPhotoLimitError):
+            _run(
+                send_announcement_post(bot, 777, "Анонс", photos, reply_markup=object())
+            )
+        self.assertEqual(bot.calls, [], "отказ приходит до вызовов Telegram")
 
     def test_three_photos_one_group_caption_first(self) -> None:
         """3 фото → ОДИН sendMediaGroup, caption только у первого."""
@@ -253,25 +248,31 @@ class DeliveryUnitsTests(unittest.TestCase):
         self.assertEqual(bot.calls, [])
 
     def test_partial_progress_resends_only_the_missing_part(self) -> None:
+        """Подтверждённая партия не переотправляется: досылается только хвост."""
+        from unittest.mock import patch
+
         bot = StubBot()
-        photos = [f"p{index}" for index in range(11)]
+        photos = [f"p{index}" for index in range(4)]
         progress = {
             "fingerprint": delivery_fingerprint("Анонс", photos),
             "step": 1,
             "ids": [101],
             "total": 2,
         }
-        ids = _run(
-            send_announcement_post(
-                bot, 777, "Анонс", photos, progress=progress, on_progress=None
+        with patch("delivery.MEDIA_GROUP_LIMIT", 2):
+            ids = _run(
+                send_announcement_post(
+                    bot, 777, "Анонс", photos, progress=progress, on_progress=None
+                )
             )
-        )
         self.assertEqual(ids, [101, 501], "подтверждённый шаг не повторяется")
-        self.assertEqual([c["type"] for c in bot.calls], ["photo"])
-        self.assertEqual(bot.calls[0]["photo"], "p10")
+        self.assertEqual([c["type"] for c in bot.calls], ["media_group"])
+        self.assertEqual([item.media for item in bot.calls[0]["media"]], ["p2", "p3"])
 
     def test_progress_write_failure_keeps_confirmed_ids(self) -> None:
         """Падение между успехом API и записью в БД не даёт дубля."""
+        from unittest.mock import patch
+
         bot = StubBot()
         progress: dict = {}
         attempts: list[int] = []
@@ -281,37 +282,45 @@ class DeliveryUnitsTests(unittest.TestCase):
             if len(attempts) == 2:
                 raise RuntimeError("БД недоступна")
 
-        photos = [f"p{index}" for index in range(11)]
-        with self.assertRaises(RuntimeError):
-            _run(
-                send_announcement_post(
-                    bot,
-                    777,
-                    "Анонс",
-                    photos,
-                    progress=progress,
-                    on_progress=on_progress,
+        photos = [f"p{index}" for index in range(4)]
+        with patch("delivery.MEDIA_GROUP_LIMIT", 2):
+            with self.assertRaises(RuntimeError):
+                _run(
+                    send_announcement_post(
+                        bot,
+                        777,
+                        "Анонс",
+                        photos,
+                        progress=progress,
+                        on_progress=on_progress,
+                    )
                 )
-            )
-        # Первая группа подтверждена и уже в памяти прогресса, несмотря на сбой
-        # записи; текст ушёл подписью ПЕРВОГО элемента группы — повтору
-        # остаётся только хвост из одного фото.
+        # Первая партия подтверждена и уже в памяти прогресса, несмотря на
+        # сбой записи; повтору остаётся только вторая партия.
         self.assertEqual(progress["step"], 1)
         self.assertEqual(len(progress["ids"]), 1)
 
         bot.calls.clear()
-        ids = _run(send_announcement_post(bot, 777, "Анонс", photos, progress=progress))
+        with patch("delivery.MEDIA_GROUP_LIMIT", 2):
+            ids = _run(
+                send_announcement_post(bot, 777, "Анонс", photos, progress=progress)
+            )
         self.assertEqual(len(ids), 2)
-        self.assertEqual([c["type"] for c in bot.calls], ["photo"])
-        self.assertIsNone(
-            bot.calls[0]["caption"], "повтор не дублирует уже доставленный текст"
-        )
+        self.assertEqual([c["type"] for c in bot.calls], ["media_group"])
 
     def test_failure_mid_way_does_not_duplicate_delivered_content(self) -> None:
-        """Сбой на хвосте: повтор не переотправляет группу и её текст."""
+        """Сбой на второй партии: повтор не переотправляет подтверждённую."""
 
         class GroupBot(StubBot):
+            def __init__(self) -> None:
+                super().__init__()
+                self.groups_sent = 0
+
             async def send_media_group(self, **kwargs: Any) -> list[FakeMessage]:
+                self.groups_sent += 1
+                if self.groups_sent == 2:
+                    # Первая партия подтверждена, вторая отклонена Telegram.
+                    raise Forbidden("Forbidden: bot was blocked")
                 self.calls.append({"type": "media_group", **kwargs})
                 count = len(kwargs.get("media") or ())
                 self._next_id += count
@@ -320,30 +329,36 @@ class DeliveryUnitsTests(unittest.TestCase):
                     for index in range(count)
                 ]
 
-        photos = [f"p{index}" for index in range(11)]
+        from unittest.mock import patch
+
+        photos = [f"p{index}" for index in range(4)]
         progress: dict = {}
-        bot = GroupBot(errors={"photo": [Forbidden("Forbidden: bot was blocked")]})
-        with self.assertRaises(Forbidden):
-            _run(send_announcement_post(bot, 777, "Анонс", photos, progress=progress))
-        self.assertEqual(progress["step"], 1, "падение не увеличено в прогресс")
-        self.assertEqual(len(progress["ids"]), 10, "id каждого фото группы")
+        bot = GroupBot()
+        with patch("delivery.MEDIA_GROUP_LIMIT", 2):
+            with self.assertRaises(Forbidden):
+                _run(
+                    send_announcement_post(bot, 777, "Анонс", photos, progress=progress)
+                )
+        self.assertEqual(progress["step"], 1, "подтверждённая партия в прогрессе")
+        self.assertEqual(progress["ids"], [501, 502], "id каждого фото партии")
         self.assertEqual(progress["total"], 2)
 
-        bot.errors.clear()
         bot.calls.clear()
-        ids = _run(send_announcement_post(bot, 777, "Анонс", photos, progress=progress))
-        self.assertEqual(len(ids), 11)
+        with patch("delivery.MEDIA_GROUP_LIMIT", 2):
+            ids = _run(
+                send_announcement_post(bot, 777, "Анонс", photos, progress=progress)
+            )
+        self.assertEqual(len(ids), 4, "id каждого фото обеих партий")
         self.assertEqual(
-            [c["type"] for c in bot.calls],
-            ["photo"],
-            "подтверждённая группа не отправлена повторно",
+            [len(item["media"]) for item in bot.calls],
+            [2],
+            "подтверждённая партия не отправлена повторно",
         )
-        self.assertEqual(bot.calls[0]["photo"], "p10")
-        self.assertIsNone(bot.calls[0]["caption"])
 
     def test_progress_total_matches_number_of_calls(self) -> None:
         """`total` = число партий: caption-first не меняет контракт прогресса."""
-        for count, expected in ((0, 1), (1, 1), (3, 1), (10, 1), (11, 2)):
+
+        for count, expected in ((0, 1), (1, 1), (3, 1), (10, 1)):
             bot = StubBot()
             progress: dict = {}
             ids = _run(
@@ -655,70 +670,76 @@ class AnnouncementDeliveryScenarioTests(unittest.TestCase):
         h.bot.errors_by_type.pop("delete_message", None)
 
     @scenario_test
-    async def test_refusal_keeps_data_and_input(self, h) -> None:
-        """2.5.3 §7: превышение лимита — короткая ошибка, данные и ввод целы."""
-        from tests.test_stage27c_announcement_ui import _callback
-
+    async def test_long_text_with_photo_is_delivered_as_rich(self, h) -> None:
+        """ТЗ §2.1: 1 фото + текст длиннее подписи — Rich Message, не отказ."""
         await h.text("/start")
-        # Длинный кирпичик (не литерал шаблона): сокращать нужно именно его.
+        # Длинный кирпичик (не литерал шаблона): 1024 он превышает, Rich-ёмкость нет.
         long_value = "Длинный текст анонса " * 150
         draft = await _to_photo_step(h, content="[main]", value=long_value)
-        photo_update = await h.photo("over-limit-photo")
+        await h.photo("long-photo")
 
-        # Одна строка про лимит вместо прежнего экрана восстановления.
-        screen = h.screen_text()
-        cat.assert_shows(self, screen, "wizard.length_refusal.not_pomeschaetsya")
-        cat.assert_shows(
-            self, screen, "wizard.length_refusal.not_pomeschaetsya", limit=1024
-        )
-        self.assertNotIn("Самые длинные поля", screen)
-        labels = [label for label, _data in h.screen_buttons()]
-        self.assertFalse(any("Изменить другое поле" in label for label in labels))
-        self.assertFalse(any("Без фотографий" in label for label in labels))
-        # Данные и фото сохранены, ввод не удалён.
+        # Длинный контент доставлен, а не отклонён: данные целы.
         stored = _stored(h, draft.id)
-        self.assertEqual(stored.photos, ("over-limit-photo",))
-        self.assertIsNone(stored.publication_status)
-        self.assertNotIn(photo_update.message.message_id, h.deleted_ids())
+        self.assertEqual(stored.publication_status, "sent")
+        self.assertEqual(stored.photos, ("long-photo",))
+        # ТЗ §5.3: Rich — ровно одна операция доставки, один message_id.
+        rich = [
+            record for record in h.bot.rich_records if record["chat_id"] == h.chat_id
+        ]
+        self.assertEqual(len(rich), 1, "Rich Message отправлен один раз")
+        self.assertEqual(
+            stored.delivered_message_ids,
+            (rich[0]["message_id"],),
+            "доставленная версия — то самое Rich Message",
+        )
+        # ТЗ §11.3: формат доставки зафиксирован в прогрессе публикации.
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
 
-        # Сокращение кирпичика доводит до шага фото: автофинала больше нет.
-        await h.callback(_callback(h, "aw_photo_back"))
-        # Poster 2.4 (P2): «✏️ Изменить ответ» удалено — экран вопроса сам
-        # принимает новый текст.
-        await h.text("Короткий анонс")
-        self.assertIn(cat.text("wizard.photos.title"), h.screen_text())
-        await h.callback(_callback(h, "aw_photo_none"))
-        sent = _stored(h, draft.id)
-        self.assertEqual(sent.publication_status, "sent")
-        self.assertEqual(sent.publication_photos, ("over-limit-photo",))
+        # Экземпляр знает фактический формат: панель Rich не нужна.
+        from tests.test_stage25_delivery_instances import _only_active
+
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "rich")
+        self.assertFalse(needs_control_panel(1, instance.delivery_format))
 
     @scenario_test
-    async def test_removing_photo_restores_4096_limit(self, h) -> None:
-        """2.5.3 §7: без фото тот же текст проходит по лимиту 4096."""
-        from tests.test_stage27c_announcement_ui import _callback
+    async def test_removing_photo_republishes_rich_as_text(self, h) -> None:
+        """ТЗ §2.1: после удаления фото длинный текст обычный (лимит 4096)."""
+        from tests.test_stage25_delivery_instances import _only_active
 
         await h.text("/start")
         long_value = "Длинный текст анонса " * 150
         draft = await _to_photo_step(h, content="[main]", value=long_value)
         await h.photo("dropped-photo")
-        cat.assert_shows(
-            self, h.screen_text(), "wizard.length_refusal.not_pomeschaetsya", limit=1024
+        # 3150 символов с фото больше не отказ: это Rich Message.
+        sent = _stored(h, draft.id)
+        self.assertEqual(sent.publication_status, "sent")
+        self.assertEqual(sent.publication_progress.get("format"), "rich")
+
+        # Удаление снимка — обычным путём: управление анонса → «Фотографии».
+        import announcement_controls as announcement_controls
+
+        instance = _only_active(h, draft.id)
+        await h.callback(
+            announcement_controls.panel_callback(
+                announcement_controls.ACTION_PHOTOS, instance.id
+            )
         )
-
-        # Удаление снимка — обычным путём: обзор черновика → «Фотографии».
-        await h.callback("main_menu")
-        await h.callback("my_announcements")
-        await h.callback(f"aw_open:{draft.id}")
-        await h.callback(_callback(h, "aw_photos"))
-        await h.callback(_callback(h, "aw_photo_del"))
-        self.assertEqual(_stored(h, draft.id).photos, ())
-        await h.callback(_callback(h, "aw_preview"))
-        await h.callback(_callback(h, "aw_send"))
-
+        # Фото-режим правит управление самого анонса: кнопки живут на нём.
+        photo_del = [
+            data
+            for _label, data in h.live_buttons()
+            if data and data.startswith("aw_photo_del")
+        ]
+        self.assertTrue(photo_del, f"нет кнопки удаления фото: {h.live_buttons()}")
+        await h.callback(photo_del[0])
+        # H3: удаление фото у доставленного анонса применяется сразу —
+        # длинный текст без фото уже обычный формат (3150 < 4096).
         sent = _stored(h, draft.id)
         self.assertEqual(sent.publication_status, "sent")
         self.assertEqual(sent.publication_photos, ())
         self.assertEqual(sent.photos, ())
+        self.assertEqual(sent.publication_progress.get("format"), "text")
         # Живой блок шага фото — не доставленный пост: проверяются только
         # сообщения, на которые ссылается черновик.
         delivered = set(sent.delivered_message_ids)

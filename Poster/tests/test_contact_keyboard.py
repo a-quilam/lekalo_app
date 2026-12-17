@@ -162,8 +162,11 @@ class ContactKeyboardTest(unittest.TestCase):
                 self.assertEqual(_latest_draft(h).revision, revision)
 
     @scenario_test
-    async def test_contact_button_obeys_delivered_caption_limit(self, h):
-        template, _, _ = _seed_personal_template(h, content="а" * 1021 + "[контакт]")
+    async def test_contact_button_obeys_delivered_capacity(self, h):
+        # ТЗ §14: лимита подписи 1024 больше нет — отказ только вне Rich-ёмкости.
+        # Контент доставляется (32762 < 32768), а добавление @ника выталкивает
+        # его за ёмкость: правка не применяется, пост и ввод целы.
+        template, _, _ = _seed_personal_template(h, content="а" * 32762 + "[контакт]")
         await h.callback(f"tp_pick:{template}")
         await h.text("Я")
         await h.photo("photo-for-caption")
