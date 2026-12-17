@@ -94,7 +94,7 @@ class BaselineCatalogsTests(unittest.TestCase):
                 (1, "baseline_1_0_0"),
                 (2, "place_photos_2_6_2"),
                 (3, "place_soft_delete"),
-            (4, "announcement_delivery_format"),
+                (4, "announcement_delivery_format"),
             ],
         )
 
@@ -106,7 +106,7 @@ class BaselineCatalogsTests(unittest.TestCase):
                 (1, "baseline_1_0_0"),
                 (2, "place_photos_2_6_2"),
                 (3, "place_soft_delete"),
-            (4, "announcement_delivery_format"),
+                (4, "announcement_delivery_format"),
             ],
         )
         tables = table_names(self.path)

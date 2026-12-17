@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 
 from delivery import (
@@ -316,6 +317,156 @@ class RichInPlaceEditTests(unittest.TestCase):
             ],
             "смена формата применена правкой Rich Message",
         )
+
+
+# --- приёмка поля и правка на месте -----------------------------------------
+
+
+class RichFieldInputTests(unittest.TestCase):
+    """Регресс: ввод поля на доставленном Rich-анонсе с 2+ фото (W4)."""
+
+    @scenario_test
+    async def test_rich_one_photo_opens_field_input(self, h) -> None:
+        """Контроль: Rich с 1 фото — ввод открывается (панели нет)."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=E2E_LONG_VALUE)
+        await h.photo("rich-p1")
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "rich")
+
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        selected = [
+            data
+            for _label, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected, "нет списка полей")
+        await h.callback(selected[0])
+        input_buttons = [
+            d for _label, d in h.live_buttons() if d and d.startswith("anq_")
+        ]
+        self.assertTrue(input_buttons, "ввод поля не открыт")
+
+    @scenario_test
+    async def test_rich_two_photos_opens_field_input(self, h) -> None:
+        """Регресс дефекта ревизии №1: Rich с 2 фото открывает ввод поля.
+
+        needs_control_panel без формата уводит 2-фоточный Rich в ветку
+        «панель», которой у Rich нет → apply_input_screen возвращал False
+        и введённый текст терялся.
+        """
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=E2E_LONG_VALUE)
+        await h.photo("rich-p1", media_group_id="mg-rich")
+        await h.photo("rich-p2", media_group_id="mg-rich")
+        await asyncio.sleep(0.5)
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "rich")
+        rich = [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id]
+        self.assertEqual(len(rich), 1, "ожидается один Rich Message с 2 фото")
+        self.assertEqual(len(stored.photos), 2)
+
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        selected = [
+            data
+            for _label, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected, "нет списка полей")
+        await h.callback(selected[0])
+        input_buttons = [
+            d for _label, d in h.live_buttons() if d and d.startswith("anq_")
+        ]
+        self.assertTrue(
+            input_buttons,
+            "поле доставленного Rich-анонса с 2 фото не открывается на ввод",
+        )
+        await h.text("Правка rich-анонса " * 10)
+        self.assertIn(
+            "Правка rich-анонса",
+            _stored(h, draft.id).publication_text or "",
+            "введённый текст не стал значением поля",
+        )
+
+    @scenario_test
+    async def test_album_two_photos_opens_field_input(self, h) -> None:
+        """Контроль: альбом с 2 фото — прежнее поведение (панель)."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value="Коротко")
+        await h.photo("alb-p1", media_group_id="mg-alb")
+        await h.photo("alb-p2", media_group_id="mg-alb")
+        await asyncio.sleep(0.5)
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "album")
+        self.assertIsNotNone(instance.panel_message_id)
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        selected = [
+            data
+            for _label, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected, "нет списка полей")
+        await h.callback(selected[0])
+        input_buttons = [
+            d for _label, d in h.live_buttons() if d and d.startswith("anq_")
+        ]
+        self.assertTrue(input_buttons, f"ввод не открыт: {h.live_buttons()}")
+        await h.text("Правка альбома")
+        self.assertIn("Правка альбома", _stored(h, draft.id).publication_text)
+
+    @scenario_test
+    async def test_rich_to_rich_photo_count_change_edits_in_place(self, h) -> None:
+        """Регресс дефекта ревизии №2: Rich→Rich со сменой числа фото —
+        правка на месте, а не замена экземпляра (ТЗ W5, §10.2).
+
+        payload Rich Message несёт и текст, и фотографии, поэтому добавление
+        или удаление фото не меняет число сообщений: правим один Rich.
+        """
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=E2E_LONG_VALUE)
+        await h.photo("rich-p1", media_group_id="mg-rich")
+        await h.photo("rich-p2", media_group_id="mg-rich")
+        await asyncio.sleep(0.5)
+        rich = [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id]
+        self.assertEqual(len(rich), 1)
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "rich")
+
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        selected = [
+            data
+            for _label, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected, "нет списка полей")
+        await h.callback(selected[0])
+        # Правка поля: значение остаётся длинным (>1024) → план снова rich,
+        # но число фото меняется с 2 на 1 (удаление).
+        await h.text("Правка rich-анонса " * 260)
+
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        self.assertIn("Правка rich-анонса", stored.publication_text or "")
+        rich_after = [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id]
+        edits_after = [
+            e
+            for e in h.bot.rich_edit_records
+            if "Правка rich-анонса" in repr(e.get("rich_message"))
+        ]
+        self.assertEqual(
+            len(rich_after),
+            1,
+            "смена числа фото у Rich пошла заменой (второй sendRichMessage)",
+        )
+        self.assertTrue(edits_after, "правка на месте не выполнена")
+        same = _only_active(h, draft.id)
+        self.assertEqual(same.id, instance.id, "экземпляр заменён вместо правки")
+        self.assertEqual(tuple(same.message_ids), tuple(instance.message_ids))
+        self.assertEqual(same.delivery_format, "rich")
 
 
 # --- помощники --------------------------------------------------------------

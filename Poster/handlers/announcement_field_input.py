@@ -551,7 +551,10 @@ async def apply_input_screen(
     кнопки списка покажет ввод снова.
     """
     keyboard = input_keyboard(field, instance.id, view=view)
-    if delivery.needs_control_panel(len(details.publication_photos)):
+    if delivery.needs_control_panel(
+        len(details.publication_photos),
+        getattr(instance, "delivery_format", None),
+    ):
         panel_id = instance.panel_message_id
         if panel_id is None:
             return False

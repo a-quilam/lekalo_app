@@ -236,8 +236,12 @@ class BaselineContractTests(_TempDatabase):
 
         self.assertEqual(
             journal(self.path),
-            [(1, BASELINE_NAME), (2, "place_photos_2_6_2"), (3, "place_soft_delete"),
-             (4, "announcement_delivery_format")],
+            [
+                (1, BASELINE_NAME),
+                (2, "place_photos_2_6_2"),
+                (3, "place_soft_delete"),
+                (4, "announcement_delivery_format"),
+            ],
         )
 
     def test_journal_keeps_baseline_first(self) -> None:
@@ -598,8 +602,12 @@ class BaselineIncompatibilityTests(_TempDatabase):
         )
         self.assertEqual(
             journal(self.path),
-            [(1, BASELINE_NAME), (2, "place_photos_2_6_2"), (3, "place_soft_delete"),
-             (4, "announcement_delivery_format")],
+            [
+                (1, BASELINE_NAME),
+                (2, "place_photos_2_6_2"),
+                (3, "place_soft_delete"),
+                (4, "announcement_delivery_format"),
+            ],
         )
 
     def test_real_database_is_not_touched(self) -> None:
@@ -740,8 +748,12 @@ class MigrationMechanismInvariantsTests(_TempDatabase):
 
         self.assertEqual(
             journal(self.path),
-            [(1, BASELINE_NAME), (2, "place_photos_2_6_2"), (3, "place_soft_delete"),
-             (4, "announcement_delivery_format")],
+            [
+                (1, BASELINE_NAME),
+                (2, "place_photos_2_6_2"),
+                (3, "place_soft_delete"),
+                (4, "announcement_delivery_format"),
+            ],
         )
         self.assertEqual(scalar(self.path, "SELECT count(*) FROM bricks"), (13,))
         self.assertEqual(

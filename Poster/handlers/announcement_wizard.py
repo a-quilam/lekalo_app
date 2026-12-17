@@ -6720,6 +6720,8 @@ def _capacity_refusal_detail(refusal) -> str:
         # Продуктовый лимит фотографий (10) — он и раньше был отказом.
         return _RICH_CAPACITY_DETAILS["media"]
     reason = getattr(getattr(refusal, "check", None), "reason", None)
+    if not isinstance(reason, str):
+        return "Сократите текст или количество абзацев."
     return _RICH_CAPACITY_DETAILS.get(reason, "Сократите текст или количество абзацев.")
 
 
@@ -8280,8 +8282,6 @@ async def _apply_in_place_change(
     # Прежний payload доставленной версии — единственный надёжный источник
     # структуры: у текстового экземпляра `message_ids` тоже длина 1.
     previous_photos = tuple(details.publication_photos)
-    if len(photos) != len(previous_photos):
-        return None
     try:
         with SessionLocal() as session:
             instance = get_active_instance(session, details.draft_id)
@@ -8310,6 +8310,15 @@ async def _apply_in_place_change(
             details.draft_id,
             exc,
         )
+        return None
+    # REVIEW-FIX (W5): Rich→Rich правится на месте при ЛЮБОМ составе медиа —
+    # payload несёт и текст, и фотографии, число сообщений экземпляра не
+    # меняется. У обычных экземпляров смена состава медиа — по-прежнему
+    # замена (§28).
+    if len(photos) != len(previous_photos) and not (
+        getattr(instance, "delivery_format", None) == "rich"
+        and plan.format.value == "rich"
+    ):
         return None
     # Клавиатура управления передаётся в правку ЯВНО (§27): Bot API не
     # документирует сохранение прежней клавиатуры у `editMessageText`/
