@@ -78,6 +78,7 @@ class AnnouncementRichDeliveryError(RuntimeError):
     и не сохраняет пустой список идентификаторов.
     """
 
+
 # Лимиты Telegram для одного анонса (после разбора entities, т.е. по
 # видимому тексту). Без фото — обычное сообщение, с фото — подпись.
 ANNOUNCEMENT_TEXT_LIMIT = 4096
@@ -158,9 +159,7 @@ def media_batches(photo_count: int) -> list[int]:
     return sizes
 
 
-def content_carries_keyboard(
-    photo_count: int, format: str | None = None
-) -> bool:
+def content_carries_keyboard(photo_count: int, format: str | None = None) -> bool:
     """
     Может ли контент анонса сам нести inline-клавиатуру (spec §20–22, ТЗ §9).
 
@@ -177,9 +176,7 @@ def content_carries_keyboard(
     return photo_count <= 1
 
 
-def needs_control_panel(
-    photo_count: int, format: str | None = None
-) -> bool:
+def needs_control_panel(photo_count: int, format: str | None = None) -> bool:
     """
     Нужна ли отдельная панель управления после доставки контента (§22, ТЗ §9).
 
@@ -329,7 +326,11 @@ async def send_announcement_post(
         raise
     if plan.format is AnnouncementFormat.RICH:
         return await _send_rich_post(
-            bot, chat_id, text, file_ids, plan,
+            bot,
+            chat_id,
+            text,
+            file_ids,
+            plan,
             reply_markup=reply_markup,
             progress=progress,
             on_progress=on_progress,
@@ -468,7 +469,6 @@ async def send_announcement_post(
         await _run(group_runner)
 
     return sent
-
 
 
 async def _send_rich_post(

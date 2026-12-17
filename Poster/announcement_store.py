@@ -2284,9 +2284,7 @@ def set_announcement_live_message_ids(
     if live_fingerprint is not None:
         live_fingerprint = live_fingerprint.strip()
         if not live_fingerprint:
-            raise AnnouncementValueError(
-                "Отпечаток живого блока не может быть пустым."
-            )
+            raise AnnouncementValueError("Отпечаток живого блока не может быть пустым.")
     cleaned: list[int] = []
     for message_id in message_ids:
         if not _valid_positive_id(message_id):
@@ -2303,9 +2301,7 @@ def set_announcement_live_message_ids(
             live_message_ids_json=(
                 json.dumps(cleaned, ensure_ascii=False) if cleaned else None
             ),
-            live_message_format=(
-                live_message_format if cleaned else None
-            ),
+            live_message_format=(live_message_format if cleaned else None),
             live_photos_json=(
                 json.dumps(checked_photos, ensure_ascii=False)
                 if cleaned and checked_photos

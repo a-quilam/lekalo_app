@@ -115,9 +115,7 @@ class AnnouncementRichLimitError(ValueError):
 
     def __init__(self, check: RichCapacityCheck) -> None:
         self.check = check
-        super().__init__(
-            f"Announcement exceeds Rich Message limits: {check.reason}."
-        )
+        super().__init__(f"Announcement exceeds Rich Message limits: {check.reason}.")
 
 
 def rich_text_length(rendered_html: str) -> int:
@@ -265,9 +263,7 @@ def build_delivery_plan(
 
     rich_payload: dict[str, Any] | None = None
     if fmt is AnnouncementFormat.RICH:
-        rich_html_text = convert_announcement_rich_html(
-            rendered_html, photos_tuple
-        )
+        rich_html_text = convert_announcement_rich_html(rendered_html, photos_tuple)
         capacity = check_rich_capacity(
             rich_html_text,
             text_length_codepoints=rich_text_length(rendered_html),

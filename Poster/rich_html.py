@@ -149,9 +149,7 @@ def _split_lines(events: list[tuple]) -> list[list[tuple]]:
 
 def _line_is_blank(line: list[tuple]) -> bool:
     """Строка без видимого текста (теги без текста пустоту не создают)."""
-    return not any(
-        ev[0] == "text" and not _is_blank(ev[1]) for ev in line
-    )
+    return not any(ev[0] == "text" and not _is_blank(ev[1]) for ev in line)
 
 
 def _line_opens_block(line: list[tuple]) -> bool:
@@ -410,9 +408,11 @@ def rich_media_prefix(photos: Sequence[str]) -> str:
         return ""
     if len(photos) == 1:
         return _img_ref(0)
-    return "<tg-collage>" + "".join(
-        _img_ref(index) for index in range(len(photos))
-    ) + "</tg-collage>"
+    return (
+        "<tg-collage>"
+        + "".join(_img_ref(index) for index in range(len(photos)))
+        + "</tg-collage>"
+    )
 
 
 def rich_media_payload(photos: Sequence[str]) -> tuple[dict[str, Any], ...]:
@@ -429,9 +429,7 @@ def rich_media_payload(photos: Sequence[str]) -> tuple[dict[str, Any], ...]:
     )
 
 
-def convert_announcement_rich_html(
-    canonical_html: str, photos: Sequence[str]
-) -> str:
+def convert_announcement_rich_html(canonical_html: str, photos: Sequence[str]) -> str:
     """Полный Rich HTML анонса: медиа-префикс + текст ниже фотографий."""
     return rich_media_prefix(photos) + _convert(canonical_html)
 

@@ -268,10 +268,9 @@ def shown_live_format(
     """
     if user_data is not None:
         state = live_state(user_data)
-        if (
-            int(state.get("draft_id") or 0) == int(draft_id)
-            and tuple(int(item) for item in state.get("ids") or ()) == tuple(message_ids)
-        ):
+        if int(state.get("draft_id") or 0) == int(draft_id) and tuple(
+            int(item) for item in state.get("ids") or ()
+        ) == tuple(message_ids):
             stored = state.get("format")
             if isinstance(stored, str) and stored in ALLOWED_DELIVERY_FORMATS:
                 return AnnouncementFormat(stored)
@@ -279,9 +278,7 @@ def shown_live_format(
                 return None
     # БД: формат пишется тем же UPDATE, что и адреса, поэтому совпадение
     # адресов делает формат достоверным.
-    factory_format = _persisted_live_format(
-        draft_id=draft_id, message_ids=message_ids
-    )
+    factory_format = _persisted_live_format(draft_id=draft_id, message_ids=message_ids)
     return factory_format
 
 
@@ -496,7 +493,12 @@ async def sync_live_block(
         # бы оставить в чате чужие снимки (дефект U2b). Пересобираем блок
         # по актуальному плану (ТЗ §11.4).
         can_edit = False
-    if can_edit and shown is not None and shown != file_ids and plan.format is not AnnouncementFormat.RICH:
+    if (
+        can_edit
+        and shown is not None
+        and shown != file_ids
+        and plan.format is not AnnouncementFormat.RICH
+    ):
         # Та же пара «число сообщений / число фото», но другой набор снимков:
         # правка подписи оставила бы старые снимки в чате. Пересобираем блок.
         logger.info(
@@ -542,9 +544,7 @@ async def sync_live_block(
         # `editMessageText` с `rich_message` (ТЗ §8.1); message_id сохраняется.
         rich_payload = plan.rich_payload or {}
         try:
-            await edit_rich_message(
-                bot, chat_id, ids[0], rich_payload
-            )
+            await edit_rich_message(bot, chat_id, ids[0], rich_payload)
             return LiveBlock(
                 message_ids=ids,
                 text=text,
@@ -575,9 +575,11 @@ async def sync_live_block(
     # показ (shown_format is None) и Rich → Rich не уведомляют; возврат в
     # обычный формат снимает флаг.
     _notify_rich_transition(
-        user_data, plan.format, was_regular=(
+        user_data,
+        plan.format,
+        was_regular=(
             shown_format is not None and shown_format is not AnnouncementFormat.RICH
-        )
+        ),
     )
     progress: dict | None = None
     if user_data is not None:

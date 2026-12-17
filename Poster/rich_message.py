@@ -597,7 +597,9 @@ def validate_rich_message(message: InputRichMessage | Mapping[str, Any]) -> None
         else:
             blocks = message["blocks"]
             if isinstance(blocks, (str, bytes)) or not isinstance(blocks, Sequence):
-                raise RichMessageError("InputRichMessage.blocks: ожидается список блоков.")
+                raise RichMessageError(
+                    "InputRichMessage.blocks: ожидается список блоков."
+                )
             if not blocks:
                 raise RichMessageError("InputRichMessage.blocks: список блоков пуст.")
             # Готовый словарь Bot API мог прийти от вызывающего кода/теста:
@@ -655,7 +657,9 @@ def _validate_media_field(media: Any, way: str) -> None:
     if isinstance(media, (str, bytes)) or not isinstance(media, Sequence):
         raise RichMessageError("InputRichMessage.media: ожидается список элементов.")
     if not media:
-        raise RichMessageError("InputRichMessage.media: список пуст (используйте None).")
+        raise RichMessageError(
+            "InputRichMessage.media: список пуст (используйте None)."
+        )
     seen: set[str] = set()
     for item in media:
         if isinstance(item, InputRichMessageMedia):
@@ -679,9 +683,7 @@ def _validate_media_field(media: Any, way: str) -> None:
                 "из латиницы, цифр, '_' и '-'."
             )
         if media_id in seen:
-            raise RichMessageError(
-                f"InputRichMessage.media: дубликат id {media_id!r}."
-            )
+            raise RichMessageError(f"InputRichMessage.media: дубликат id {media_id!r}.")
         seen.add(media_id)
         if isinstance(media_obj, InputMediaPhoto):
             continue  # живой объект dataclass-формы
@@ -690,7 +692,7 @@ def _validate_media_field(media: Any, way: str) -> None:
             # {"type": "photo", "media": file_id | attach://…}.
             if media_obj.get("type") != "photo" or not media_obj.get("media"):
                 raise RichMessageError(
-                    'InputRichMessage.media.media: ожидается фото — '
+                    "InputRichMessage.media.media: ожидается фото — "
                     '{"type": "photo", "media": file_id} (или InputMediaPhoto).'
                 )
             continue
@@ -1115,5 +1117,7 @@ async def edit_rich_message(
     if isinstance(result, bool):
         return message_id
     message = _message_from_result(bot, result)
-    logger.info("Rich Message отредактировано (chat_id=%s, message_id=%s).", chat_id, message_id)
+    logger.info(
+        "Rich Message отредактировано (chat_id=%s, message_id=%s).", chat_id, message_id
+    )
     return message
