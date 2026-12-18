@@ -451,6 +451,129 @@ class RichFormatSwitchNavigationTests(unittest.TestCase):
         self.assertEqual(len(rows), 4, "промежуточные версии потеряны")
 
 
+# --- B3 (ТЗ v3 §4): уведомление о переходе в расширенный формат --------------
+
+
+class RichTransitionNoticeTests(unittest.TestCase):
+    """
+    B3: ровно одно уведомление при ordinary→Rich, ноль при обратном.
+
+    Красная база: механизм уведомления отсутствует — ни события перехода,
+    ни строки в служебном экране, ни кнопки на управлении готового Rich.
+
+    Уведомление (ТЗ §1): «ℹ️ Пост автоматически переведён в расширенный
+    формат.» — не часть публикуемого HTML, отдельного сообщения нет; на
+    готовом Rich — временная верхняя строка существующей клавиатуры
+    (`anp_rich_info:<instance_id>`, ТЗ §4.4).
+    """
+
+    NOTICE_TEXT = "ℹ️ Пост автоматически переведён в расширенный формат."
+    LONG_VALUE = "а" * 1600  # > 1024 (порог с фото) → RICH
+    SHORT_VALUE = "Коротко"
+
+    @staticmethod
+    def _selected(h) -> str:
+        selected = [
+            data
+            for _l, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        assert selected, f"нет списка полей: {h.live_buttons()}"
+        return selected[0]
+
+    @staticmethod
+    def _notice_buttons(h) -> list[tuple[str, str]]:
+        return [
+            (label, data)
+            for label, data in h.live_buttons()
+            if data and data.startswith("anp_rich_info:")
+        ]
+
+    @scenario_test
+    async def test_notice_once_per_ordinary_to_rich(self, h) -> None:
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=self.SHORT_VALUE)
+        await h.photo("rich-photo")
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "photo")
+        self.assertEqual(self._notice_buttons(h), [], "уведомление до смены формата")
+
+        # PHOTO → RICH: ровно одно уведомление, адресованное новому экземпляру.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        await h.callback(self._selected(h))
+        await h.text(self.LONG_VALUE)
+        rich = _only_active(h, draft.id)
+        self.assertEqual(rich.delivery_format, "rich")
+        notices = self._notice_buttons(h)
+        self.assertEqual(len(notices), 1, f"одно уведомление: {notices}")
+        self.assertEqual(notices[0][0], self.NOTICE_TEXT)
+        self.assertEqual(notices[0][1], f"anp_rich_info:{rich.id}")
+        # Уведомление не часть публикуемого HTML (ТЗ §5.1.1).
+        for record in h.bot.rich_records:
+            self.assertNotIn(self.NOTICE_TEXT, repr(record.get("rich_message")))
+
+        # Обратно RICH → PHOTO: уведомления нет.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, rich.id))
+        await h.callback(self._selected(h))
+        await h.text(self.SHORT_VALUE)
+        photo = _only_active(h, draft.id)
+        self.assertEqual(photo.delivery_format, "photo")
+        self.assertEqual(
+            self._notice_buttons(h), [], "уведомление при обратном переходе"
+        )
+
+        # Снова ordinary → Rich: уведомление появляется вновь.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, photo.id))
+        await h.callback(self._selected(h))
+        await h.text(self.LONG_VALUE)
+        rich2 = _only_active(h, draft.id)
+        self.assertEqual(rich2.delivery_format, "rich")
+        notices2 = self._notice_buttons(h)
+        self.assertEqual(len(notices2), 1, "повторный ordinary→Rich уведомляет вновь")
+        self.assertEqual(notices2[0][1], f"anp_rich_info:{rich2.id}")
+
+    @scenario_test
+    async def test_live_ordinary_finalize_to_rich_notifies(self, h) -> None:
+        """Прямая финализация ordinary live (текст без фото) уведомляет."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=self.LONG_VALUE)
+        # Live-блок ещё обычный: 1600 < 4096 (порог без фото), фото нет.
+        stored_live = _stored(h, draft.id)
+        self.assertTrue(stored_live.live_message_ids, "живой блок сохранён")
+        self.assertFalse(
+            [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id],
+            "live-блок ещё не Rich",
+        )
+
+        await h.photo("live-photo")
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
+        rich_inst = _only_active(h, draft.id)
+        self.assertEqual(rich_inst.delivery_format, "rich")
+        notices = self._notice_buttons(h)
+        self.assertEqual(
+            len(notices), 1, f"уведомление после финализации: {notices}"
+        )
+        self.assertEqual(notices[0][1], f"anp_rich_info:{rich_inst.id}")
+
+    @scenario_test
+    async def test_first_rich_live_finalize_no_notice(self, h) -> None:
+        """Первый показ сразу Rich (5475 > 4096 → live уже Rich) — не смена."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=E2E_LONG_VALUE)
+        self.assertTrue(
+            [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id],
+            "live-блок уже Rich без фото",
+        )
+        await h.photo("rich-photo")
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
+        self.assertEqual(
+            self._notice_buttons(h), [], "первый Rich — не смена формата"
+        )
+
+
 # --- приёмка поля и правка на месте -----------------------------------------
 
 

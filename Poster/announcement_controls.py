@@ -41,7 +41,14 @@ ACTION_DATA = "data"
 ACTION_PHOTOS = "photos"
 ACTION_EXTRAS = "extras"
 ACTION_MENU = "menu"
-PANEL_ACTIONS = (ACTION_DATA, ACTION_PHOTOS, ACTION_EXTRAS, ACTION_MENU)
+# «rich_info» — временная кнопка-уведомление ordinary→Rich (ТЗ v3 §4.4):
+# на клавиатуре готового Rich она показывает только полный текст уведомления
+# (`query.answer`), ничего не меняя. В PANEL_ACTIONS она входит, чтобы
+# `panel_callback`/`parse_panel_callback`/`PANEL_CALLBACK_PATTERN` принимали
+# её как обычное действие панели; обработчик отвечает на неё до любых side
+# effects (см. handlers/announcement_panel.py).
+ACTION_RICH_INFO = "rich_info"
+PANEL_ACTIONS = (ACTION_DATA, ACTION_PHOTOS, ACTION_EXTRAS, ACTION_MENU, ACTION_RICH_INFO)
 
 # Фильтр обработчика: только известные действия и числовой id экземпляра.
 # Строже `parse_panel_callback` он не заменяет: подделанный callback с тем же
@@ -307,6 +314,38 @@ def panel_keyboard(
         ]
     )
     return InlineKeyboardMarkup(rows)
+
+
+def rich_info_notice_text() -> str:
+    """Полный текст уведомления о переходе ordinary→Rich (ТЗ v3 §1)."""
+    return tr("wizard.rich_transition.notice")
+
+
+def rich_info_callback(instance_id: int) -> str:
+    """`callback_data` кнопки-уведомления: `anp_rich_info:<instance_id>`."""
+    return f"{PANEL_CALLBACK_PREFIX}{ACTION_RICH_INFO}:{int(instance_id)}"
+
+
+def with_rich_notice(
+    keyboard: InlineKeyboardMarkup | None,
+    instance_id: int | None,
+) -> InlineKeyboardMarkup | None:
+    """
+    Временная верхняя строка-уведомление на управлении готового Rich (§4.4).
+
+    Уведомление — не часть публикуемого HTML и не отдельное сообщение:
+    полная строка каталога становится label'ом первой кнопки существующей
+    клавиатуры (`anp_rich_info:<instance_id>`), все прежние строки и порядок
+    сохраняются. `None`/чужой экземпляр — клавиатура возвращается без изменений.
+    """
+    if keyboard is None or instance_id is None:
+        return keyboard
+    rows = [list(row) for row in keyboard.inline_keyboard]
+    notice = InlineKeyboardButton(
+        rich_info_notice_text(),
+        callback_data=rich_info_callback(instance_id),
+    )
+    return InlineKeyboardMarkup([[notice], *rows])
 
 
 def panel_text() -> str:

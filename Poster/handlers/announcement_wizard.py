@@ -51,6 +51,7 @@ from telegram.ext import (
 
 import announcement_controls
 import delivery
+from handlers import rich_transition_notice
 from announcement_format import (
     AnnouncementPhotoLimitError,
     AnnouncementRichLimitError,
@@ -264,6 +265,92 @@ PRIVATE_CHAT_ONLY = tr("errors.private_chat_only")
 
 def _user_id(update: Update) -> int:
     return ctx.user(update).id
+
+
+def _pending_user_data(context: ContextTypes.DEFAULT_TYPE) -> dict[str, Any]:
+    """Хранилище pending-записи (ТЗ v3 §4.1): `context.user_data`."""
+    return ctx.data(context)
+
+
+def _record_rich_transition(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    draft_id: int,
+    receipt,
+    instance,
+) -> str | None:
+    """
+    Фиксирует ordinary→Rich ПОСЛЕ доказанной регистрации экземпляра (§4.3).
+
+    Строится на receipt (B1), а не на второй независимой проверке: событие
+    ставится только когда доставка подтверждена (`receipt` есть), прежний
+    формат был обычным (text/photo/album), доставлен именно Rich и
+    экземпляр зарегистрирован с адресами receipt. Повтор тех же адресов
+    (Rich→Rich edit, явное переиздание того же Rich) события не создаёт.
+    Возвращает `event_key` или None — перехода не было.
+    """
+    if receipt is None or instance is None:
+        return None
+    if str(receipt.previous_format) not in ("text", "photo", "album"):
+        return None
+    if str(receipt.delivery_format) != "rich":
+        return None
+    actor_id = int(receipt.actor_id)
+    chat_id = int(receipt.chat_id)
+    registered_ids = tuple(
+        int(item) for item in (instance.message_ids or ()) if item is not None
+    )
+    if tuple(int(item) for item in receipt.message_ids or ()) != registered_ids:
+        return None
+    user_data = _pending_user_data(context)
+    return rich_transition_notice.record_transition(
+        user_data,
+        actor_id=actor_id,
+        chat_id=chat_id,
+        draft_id=int(draft_id),
+        kind=rich_transition_notice.KIND_INSTANCE,
+        message_ids=registered_ids,
+        revision=int(receipt.final_revision),
+        instance_id=int(instance.id),
+        generation=int(instance.generation),
+    )
+
+
+def _promote_pending_rich_notice(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    draft_id: int,
+    event_key: str,
+    instance,
+    message_ids,
+    revision: int | None = None,
+) -> None:
+    """Переносит live-событие на зарегистрированный экземпляр (§4.3)."""
+    if instance is None:
+        return
+    rich_transition_notice.promote_to_instance(
+        _pending_user_data(context),
+        event_key=event_key,
+        instance_id=int(instance.id),
+        generation=int(instance.generation) if instance.generation is not None else None,
+        message_ids=message_ids,
+        revision=revision,
+    )
+
+
+def _clear_rich_notice(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    draft_id: int | None = None,
+) -> None:
+    """
+    Снимает pending-запись маршрута: смена черновика, явный выход,
+    подтверждённый переход Rich→ordinary (§4.1).
+    """
+    rich_transition_notice.clear_for_route(
+        _pending_user_data(context),
+        draft_id=draft_id if draft_id is not None else None,
+    )
 
 
 # Короткие технические коды журнала событий (этап B). `SCREEN_FIELD_INPUT`
