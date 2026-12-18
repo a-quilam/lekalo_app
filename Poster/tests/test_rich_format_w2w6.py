@@ -552,9 +552,7 @@ class RichTransitionNoticeTests(unittest.TestCase):
         rich_inst = _only_active(h, draft.id)
         self.assertEqual(rich_inst.delivery_format, "rich")
         notices = self._notice_buttons(h)
-        self.assertEqual(
-            len(notices), 1, f"уведомление после финализации: {notices}"
-        )
+        self.assertEqual(len(notices), 1, f"уведомление после финализации: {notices}")
         self.assertEqual(notices[0][1], f"anp_rich_info:{rich_inst.id}")
 
     @scenario_test
@@ -569,9 +567,7 @@ class RichTransitionNoticeTests(unittest.TestCase):
         await h.photo("rich-photo")
         stored = _stored(h, draft.id)
         self.assertEqual(stored.publication_progress.get("format"), "rich")
-        self.assertEqual(
-            self._notice_buttons(h), [], "первый Rich — не смена формата"
-        )
+        self.assertEqual(self._notice_buttons(h), [], "первый Rich — не смена формата")
 
 
 # --- приёмка поля и правка на месте -----------------------------------------

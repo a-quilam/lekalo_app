@@ -49,7 +49,6 @@ from announcement_store import (
     build_announcement_render_payload,
     set_announcement_live_message_ids,
 )
-from handlers import rich_transition_notice
 from database import SessionLocal
 from delivery import (
     LIVE_LINK_PREVIEW,
@@ -58,6 +57,7 @@ from delivery import (
     media_batches,
     send_announcement_post,
 )
+from handlers import rich_transition_notice
 from models import AnnouncementDraft
 from rich_message import edit_rich_message
 from template_compiler import render_announcement

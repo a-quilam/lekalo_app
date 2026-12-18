@@ -557,9 +557,9 @@ async def apply_input_screen(
     """
     keyboard = input_keyboard(field, instance.id, view=view)
     if rich_notice:
-        keyboard = announcement_controls.with_rich_notice(
-            keyboard, instance.id
-        ) or keyboard
+        keyboard = (
+            announcement_controls.with_rich_notice(keyboard, instance.id) or keyboard
+        )
     if delivery.needs_control_panel(
         len(details.publication_photos),
         getattr(instance, "delivery_format", None),

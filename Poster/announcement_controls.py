@@ -48,7 +48,13 @@ ACTION_MENU = "menu"
 # её как обычное действие панели; обработчик отвечает на неё до любых side
 # effects (см. handlers/announcement_panel.py).
 ACTION_RICH_INFO = "rich_info"
-PANEL_ACTIONS = (ACTION_DATA, ACTION_PHOTOS, ACTION_EXTRAS, ACTION_MENU, ACTION_RICH_INFO)
+PANEL_ACTIONS = (
+    ACTION_DATA,
+    ACTION_PHOTOS,
+    ACTION_EXTRAS,
+    ACTION_MENU,
+    ACTION_RICH_INFO,
+)
 
 # Фильтр обработчика: только известные действия и числовой id экземпляра.
 # Строже `parse_panel_callback` он не заменяет: подделанный callback с тем же
