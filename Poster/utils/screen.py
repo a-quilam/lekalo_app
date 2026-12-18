@@ -138,7 +138,7 @@ async def render_screen(
     ref = screen_ref(user_data)
     if ref and ref["chat_id"] == chat_id:
         try:
-            await bot.edit_message_text(
+            result = await bot.edit_message_text(
                 text=text,
                 chat_id=ref["chat_id"],
                 message_id=ref["message_id"],
@@ -146,6 +146,12 @@ async def render_screen(
                 reply_markup=reply_markup,
                 link_preview_options=SCREEN_LINK_PREVIEW,
             )
+            # Ответ Telegram (если содержит chat.id) должен подтверждать тот
+            # же адрес, иначе это не подтверждение нашего экрана.
+            result_chat = getattr(result, "chat", None)
+            result_chat_id = getattr(result_chat, "id", None)
+            if result_chat_id is not None and int(result_chat_id) != int(chat_id):
+                return False
             return True
         except TelegramError as e:
             if "message is not modified" in str(e).lower():
@@ -153,8 +159,13 @@ async def render_screen(
                 return True
             logger.info(f"Экран не отредактирован ({e}) — создаю новый.")
     message = await send_screen(bot, chat_id, text, reply_markup)
-    if message is not None and getattr(message, "message_id", None) is not None:
-        remember_screen(user_data, chat_id, message.message_id)
+    mid = getattr(message, "message_id", None)
+    if type(mid) is int and mid > 0:
+        result_chat = getattr(message, "chat", None)
+        result_chat_id = getattr(result_chat, "id", None)
+        if result_chat_id is not None and int(result_chat_id) != int(chat_id):
+            return False
+        remember_screen(user_data, chat_id, mid)
         return True
     return False
 

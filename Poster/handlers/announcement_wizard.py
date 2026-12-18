@@ -51,7 +51,6 @@ from telegram.ext import (
 
 import announcement_controls
 import delivery
-from handlers import rich_transition_notice
 from announcement_format import (
     AnnouncementPhotoLimitError,
     AnnouncementRichLimitError,
@@ -147,6 +146,7 @@ from catalogs_store import (
 from database import SessionLocal
 from handlers import (
     announcement_field_input,
+    rich_transition_notice,
     wizard_live,
     wizard_photos,
     wizard_questions,
@@ -162,6 +162,7 @@ from rich_message import edit_rich_message
 from template_compiler import (
     PLACEHOLDER_TEXT,
     TemplateCompileError,
+    visible_text_length,
 )
 from template_store import (
     TemplateError,
@@ -332,7 +333,9 @@ def _promote_pending_rich_notice(
         _pending_user_data(context),
         event_key=event_key,
         instance_id=int(instance.id),
-        generation=int(instance.generation) if instance.generation is not None else None,
+        generation=(
+            int(instance.generation) if instance.generation is not None else None
+        ),
         message_ids=message_ids,
         revision=revision,
     )
@@ -365,7 +368,14 @@ def _pending_rich_notice_for_instance(
     None — события нет, оно чужое (другой маршрут/адрес) или уже показано:
     после показа строка уведомления на следующем обычном рендере убирается.
     """
-    if instance is None:
+    if instance is None or not instance.is_active:
+        return None
+    if instance.draft_id != details.draft_id or instance.chat_id != ctx.chat(update).id:
+        return None
+    if str(instance.delivery_format) != "rich":
+        return None
+    ids = tuple(instance.message_ids)
+    if not ids or any(type(mid) is not int or mid <= 0 for mid in ids):
         return None
     pending = rich_transition_notice.peek_pending(
         _pending_user_data(context),
@@ -373,9 +383,12 @@ def _pending_rich_notice_for_instance(
         chat_id=ctx.chat(update).id,
         draft_id=int(details.draft_id),
         instance_id=int(instance.id),
+        message_ids=ids,
         kind=rich_transition_notice.KIND_INSTANCE,
     )
     if pending is None or pending.get("shown"):
+        return None
+    if pending.get("generation") != instance.generation:
         return None
     return pending
 
@@ -403,9 +416,9 @@ def _service_text_with_rich_notice(text: str) -> str | None:
     pending остаётся до следующего допустимого рендера, полное значение
     и анонс не меняются. Строка идёт в конец текста — после ошибок экрана.
     """
-    notice = announcement_controls.rich_info_notice_text()
+    notice = _h(announcement_controls.rich_info_notice_text())
     candidate = f"{text}\n{notice}" if text else notice
-    if len(candidate) > SERVICE_SCREEN_TEXT_LIMIT:
+    if visible_text_length(candidate) > SERVICE_SCREEN_TEXT_LIMIT:
         return None
     return candidate
 
@@ -508,7 +521,18 @@ def _fresh_ui() -> dict[str, Any]:
     }
 
 
-def _clear_ui(context: ContextTypes.DEFAULT_TYPE) -> None:
+def _clear_ui(context: ContextTypes.DEFAULT_TYPE, update: Update | None = None) -> None:
+    if update is not None:
+        draft_id = None
+        ui = _ui(context)
+        if ui.get("draft_id"):
+            draft_id = int(ui["draft_id"])
+        else:
+            snapshot = _load_resume(_user_id(update)) or {}
+            if snapshot.get("source") == "field" and snapshot.get("draft_id"):
+                draft_id = int(snapshot["draft_id"])
+        if draft_id:
+            _clear_rich_notice(context, draft_id=draft_id)
     ctx.data(context).pop("announcement_ui", None)
 
 
@@ -1417,6 +1441,47 @@ async def _answer(
         logger.debug("Не удалось ответить на callback: %s", exc)
 
 
+def _pending_belongs_to_route(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, pending: dict[str, Any]
+) -> bool:
+    """
+    Относится ли pending ordinary→Rich к тому маршруту, который рисует `_render`.
+
+    В `_render` допустим только live-переход: экземплярные события показывает
+    штатная клавиатура/панель экземпляра. Для live нужен подтверждённый
+    показанный Rich-блок того же черновика с теми же message_id — одного
+    actor/chat недостаточно (HOME, чужой черновик и старая кнопка событие
+    не потребляют).
+    """
+    if pending.get("kind") != rich_transition_notice.KIND_LIVE:
+        return False
+    ui = _ui(context)
+    try:
+        draft_id = int(ui.get("draft_id") or 0)
+        pending_draft = int(pending.get("draft_id") or 0)
+    except (TypeError, ValueError):
+        return False
+    if draft_id <= 0 or draft_id != pending_draft:
+        return False
+    if ui.get("nav_current") == NAV_HOME:
+        return False
+    state = wizard_live.live_state(_pending_user_data(context))
+    try:
+        if int(state.get("draft_id") or 0) != draft_id:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if str(state.get("format") or "") != "rich":
+        return False
+    state_ids = tuple(state.get("ids") or ())
+    pending_ids = tuple(pending.get("message_ids") or ())
+    if not state_ids or state_ids != pending_ids:
+        return False
+    if any(type(mid) is not int or mid <= 0 for mid in state_ids):
+        return False
+    return True
+
+
 async def _render(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1436,10 +1501,17 @@ async def _render(
         user_data, actor_id=user_id, chat_id=chat_id
     )
     shown_text = text
-    if pending is not None and not pending.get("shown"):
-        shown_text = _service_text_with_rich_notice(text)
-        if shown_text is None:
-            pending = None
+    notice_to_mark = None
+    # pending ограничен целевым маршрутом: чужой экран событие не показывает.
+    if (
+        pending is not None
+        and not pending.get("shown")
+        and _pending_belongs_to_route(update, context, pending)
+    ):
+        candidate = _service_text_with_rich_notice(text)
+        if candidate is not None:
+            shown_text = candidate
+            notice_to_mark = pending
     shown = await screen.render_screen(
         context,
         user_data,
@@ -1449,8 +1521,8 @@ async def _render(
         user_id=user_id,
         contact_input=contact_input,
     )
-    if shown and pending is not None and not pending.get("shown"):
-        _mark_rich_notice_shown(context, pending)
+    if shown and notice_to_mark is not None:
+        _mark_rich_notice_shown(context, notice_to_mark)
     # Poster 2.3 H1: ref экрана и режим ввода фиксируются одной записью.
     # Снимок нужен, чтобы после рестарта службы следующий текст продолжил шаг,
     # а не провалился в подсказку главного меню.
@@ -3994,6 +4066,15 @@ async def _save_question_value(
                 result.details,
                 instance=instance,
             )
+        else:
+            # Дальнейшего рендера нет: единственный финальный экран
+            # управления — здесь же показывается pending-уведомление.
+            await _show_announcement_controls(
+                update,
+                context,
+                result.details,
+                instance=instance,
+            )
         return AW_PREVIEW
     return await _advance_question(
         update,
@@ -4271,9 +4352,9 @@ async def _show_announcement_controls(
         update, context, details, instance
     )
     if pending_notice is not None:
-        keyboard = announcement_controls.with_rich_notice(
-            keyboard, instance.id
-        ) or keyboard
+        keyboard = (
+            announcement_controls.with_rich_notice(keyboard, instance.id) or keyboard
+        )
     if delivery.needs_control_panel(
         len(details.publication_photos),
         getattr(instance, "delivery_format", None),
@@ -4353,9 +4434,9 @@ async def _apply_field_list(
         update, context, details, instance
     )
     if pending_notice is not None:
-        keyboard = announcement_controls.with_rich_notice(
-            keyboard, instance.id
-        ) or keyboard
+        keyboard = (
+            announcement_controls.with_rich_notice(keyboard, instance.id) or keyboard
+        )
     if delivery.needs_control_panel(
         len(details.publication_photos),
         getattr(instance, "delivery_format", None),
@@ -7268,7 +7349,12 @@ async def _apply_immediately(
     outcome = _DeliveryOutcome()
     base_revision = int(details.revision)
     await _finish_and_deliver(
-        update, context, details, outcome=outcome, base_revision=base_revision
+        update,
+        context,
+        details,
+        outcome=outcome,
+        base_revision=base_revision,
+        defer_rich_notice=True,
     )
     try:
         fresh = _session_details(_user_id(update), details.draft_id)
@@ -7686,9 +7772,9 @@ async def _render_photo_mode(
         update, context, details, instance
     )
     if pending_notice is not None:
-        keyboard = announcement_controls.with_rich_notice(
-            keyboard, instance.id
-        ) or keyboard
+        keyboard = (
+            announcement_controls.with_rich_notice(keyboard, instance.id) or keyboard
+        )
     chat_id = ctx.chat(update).id
     if delivery.needs_control_panel(total, getattr(instance, "delivery_format", None)):
         panel_id = instance.panel_message_id
@@ -8264,6 +8350,7 @@ async def _finish_and_deliver(
     notice: str | None = None,
     outcome: "_DeliveryOutcome | None" = None,
     base_revision: int | None = None,
+    defer_rich_notice: bool = False,
 ) -> int:
     """
     Собирает анонс из текущих данных и сразу доставляет его в этот чат.
@@ -8426,6 +8513,7 @@ async def _finish_and_deliver(
             text=preview.html,
             photos=tuple(preview.draft.photos),
             outcome=outcome,
+            defer_rich_notice=defer_rich_notice,
         )
         if promoted is not None:
             # §18: итогового экрана нет — результат уходит ответом на
@@ -8436,6 +8524,16 @@ async def _finish_and_deliver(
                 promoted,
                 notice=notice or tr("wizard.ready.sent"),
             )
+    pending_live_key = None
+    pending_live = rich_transition_notice.peek_pending(
+        _pending_user_data(context),
+        actor_id=_user_id(update),
+        chat_id=ctx.chat(update).id,
+        draft_id=int(details.draft_id),
+        kind=rich_transition_notice.KIND_LIVE,
+    )
+    if pending_live is not None and not pending_live.get("shown"):
+        pending_live_key = str(pending_live.get("event_key") or "") or None
     try:
         with SessionLocal() as session:
             publication = begin_announcement_publication(
@@ -8460,6 +8558,8 @@ async def _finish_and_deliver(
         stale_live_ids=stale_live_ids,
         outcome=outcome,
         base_revision=base_revision,
+        pending_live_event_key=pending_live_key,
+        defer_rich_notice=defer_rich_notice,
     )
 
 
@@ -8473,6 +8573,7 @@ async def _promote_live_post(
     text: str | None = None,
     outcome: "_DeliveryOutcome | None" = None,
     base_revision: int | None = None,
+    defer_rich_notice: bool = False,
 ):
     """
     Признаёт подтверждённый верхний блок готовым постом без новой отправки.
@@ -8554,7 +8655,7 @@ async def _promote_live_post(
         )
         return None
     live_format = shown_format or plan.format.value
-    total = len(delivery.media_batches(len(photos))) or 1
+    total = max(int(plan.operation_count), 1)
     progress: dict[str, object] = {
         "fingerprint": current,
         "step": total,
@@ -8649,10 +8750,12 @@ async def _promote_live_post(
             message_ids=instance.message_ids,
             revision=int(promoted.revision),
         )
-        if not pending.get("shown"):
+        if not pending.get("shown") and not defer_rich_notice:
             # Ещё не показанное уведомление — на клавиатуру нового
             # экземпляра штатным рендером управления; показ отметится
-            # только после подтверждённой правки.
+            # только после подтверждённой правки. При немедленном
+            # применении финальный экран рисует вызывающий слой — событие
+            # остаётся pending до его подтверждённого рендера.
             await _show_announcement_controls(
                 update, context, promoted, instance=instance
             )
@@ -9575,6 +9678,8 @@ async def _run_announcement_publication(
     stale_live_ids: Sequence[int] = (),
     outcome: "_DeliveryOutcome | None" = None,
     base_revision: int | None = None,
+    pending_live_event_key: str | None = None,
+    defer_rich_notice: bool = False,
 ) -> int:
     """
     Отправляет только замороженный payload и сохраняет прогресс после каждой
@@ -9732,7 +9837,7 @@ async def _run_announcement_publication(
     # на самом сообщении. Сбой учёта не отменяет уже доставленный анонс.
     # Формат доставки — из прогресса публикации (ТЗ §11.2): его пишет store
     # при начале отправки, значение прошло whitelist `ALLOWED_DELIVERY_FORMATS`.
-    await _ensure_delivered_instance(
+    delivered_instance = await _ensure_delivered_instance(
         context.bot,
         chat_id,
         draft_id,
@@ -9741,6 +9846,27 @@ async def _run_announcement_publication(
         fingerprint=_delivery_fingerprint(publication.text, publication.photos),
         format=progress.get("format"),
     )
+    if (
+        pending_live_event_key
+        and delivered_instance is not None
+        and str(delivered_instance.delivery_format) == "rich"
+    ):
+        _promote_pending_rich_notice(
+            context,
+            draft_id=int(draft_id),
+            event_key=pending_live_event_key,
+            instance=delivered_instance,
+            message_ids=delivered_instance.message_ids,
+            revision=int(details.revision),
+        )
+        if not defer_rich_notice:
+            pending_notice = _pending_rich_notice_for_instance(
+                update, context, details, delivered_instance
+            )
+            if pending_notice is not None:
+                await _show_announcement_controls(
+                    update, context, details, instance=delivered_instance
+                )
     # U5: живой блок, который не удалось признать доставленным (нет
     # доказанной синхронизации, отказ правки/пересборки), остался в чате
     # второй копией текста. Это временный интерфейсный мусор конструктора,
@@ -10465,7 +10591,7 @@ async def leave_announcement(
                     "Не удалось закрыть старое управление: %s", type(exc).__name__
                 )
                 retry.append(instance_id)
-    _clear_ui(context)
+    _clear_ui(context, update)
     drop_resume_snapshot(update, context)
     forget_conversation_state(update, context)
     return retry
@@ -10481,7 +10607,7 @@ async def _exit_to_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def _close_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_id = _user_id(update)
-    _clear_ui(context)
+    _clear_ui(context, update)
     _clear_other_sessions(user_id)
     # H1: `/cancel` закрывает конструктор; черновик остаётся в «📂 Мои
     # анонсы», но текст после отмены в него уже не попадает.
@@ -10512,25 +10638,25 @@ async def handle_navigation_callback(
         _clear_ui(context)
         return await open_my_announcements(update, context)
     if data == "places":
-        _clear_ui(context)
+        _clear_ui(context, update)
         from handlers.places import open_places
 
         await open_places(update, context)
         return ConversationHandler.END
     if data == "bricks":
-        _clear_ui(context)
+        _clear_ui(context, update)
         from handlers.bricks import HUB_ORIGIN_WIZARD, open_bricks
 
         await open_bricks(update, context, origin=HUB_ORIGIN_WIZARD)
         return ConversationHandler.END
     if data == "templates":
-        _clear_ui(context)
+        _clear_ui(context, update)
         from handlers.templates import open_templates
 
         await open_templates(update, context)
         return ConversationHandler.END
     if data == "admin_panel":
-        _clear_ui(context)
+        _clear_ui(context, update)
         from handlers.admin import open_admin
 
         await open_admin(update, context)
@@ -10573,7 +10699,7 @@ async def handle_unexpected_callback(
 async def _command_to_section(
     update: Update, context: ContextTypes.DEFAULT_TYPE, target: str
 ) -> int:
-    _clear_ui(context)
+    _clear_ui(context, update if target != "help" else None)
     _clear_other_sessions(_user_id(update))
     # H1: переход в другой раздел закрывает приём ввода конструктора.
     # Справка выходом не является (контракт 2.5.1, так же как кнопка
@@ -12108,6 +12234,7 @@ async def _command_new_wizard(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> int:
     await _reanchor(update, context)
+    _clear_ui(context, update)
     ctx.data(context)["announcement_ui"] = _fresh_ui()
     return await _render_home(update, context)
 
