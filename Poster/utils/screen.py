@@ -110,9 +110,14 @@ async def render_screen(
     *,
     user_id: int | None = None,
     contact_input: bool = False,
-) -> None:
+) -> bool:
     """
     Рисует экран: правит существующее сообщение, при неудаче создаёт новое.
+
+    Обратно совместимый результат (ТЗ v3 §4.2): True — показ подтверждён
+    (успешный edit либо доказанный «message is not modified» того же
+    экрана, либо валидный ID нового экрана); False — подтверждения нет.
+    Существующие вызывающие могут игнорировать результат.
 
     Неудаль редактирования (сообщение удалено, потеряно после рестарта,
     недоступно) — не ошибка для пользователя: создаётся новый экран.
@@ -141,15 +146,17 @@ async def render_screen(
                 reply_markup=reply_markup,
                 link_preview_options=SCREEN_LINK_PREVIEW,
             )
-            return
+            return True
         except TelegramError as e:
             if "message is not modified" in str(e).lower():
                 logger.info("Экран уже актуален (message is not modified).")
-                return
+                return True
             logger.info(f"Экран не отредактирован ({e}) — создаю новый.")
     message = await send_screen(bot, chat_id, text, reply_markup)
-    if message is not None:
+    if message is not None and getattr(message, "message_id", None) is not None:
         remember_screen(user_data, chat_id, message.message_id)
+        return True
+    return False
 
 
 async def send_screen(bot, chat_id: int, text: str, reply_markup) -> Message:

@@ -353,6 +353,63 @@ def _clear_rich_notice(
     )
 
 
+def _pending_rich_notice_for_instance(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    details,
+    instance,
+) -> dict[str, Any] | None:
+    """
+    Ещё не показанное уведомление ordinary→Rich для этого экземпляра (§4.4).
+
+    None — события нет, оно чужое (другой маршрут/адрес) или уже показано:
+    после показа строка уведомления на следующем обычном рендере убирается.
+    """
+    if instance is None:
+        return None
+    pending = rich_transition_notice.peek_pending(
+        _pending_user_data(context),
+        actor_id=_user_id(update),
+        chat_id=ctx.chat(update).id,
+        draft_id=int(details.draft_id),
+        instance_id=int(instance.id),
+        kind=rich_transition_notice.KIND_INSTANCE,
+    )
+    if pending is None or pending.get("shown"):
+        return None
+    return pending
+
+
+def _mark_rich_notice_shown(
+    context: ContextTypes.DEFAULT_TYPE, pending: dict[str, Any] | None
+) -> None:
+    """Отмечает показ ТОЛЬКО после подтверждённого рендера (§4.4)."""
+    if not pending:
+        return
+    rich_transition_notice.mark_shown(
+        _pending_user_data(context), event_key=str(pending.get("event_key") or "")
+    )
+
+
+# Бюджет текста штатного служебного экрана Telegram (ТЗ v3 §4.2).
+SERVICE_SCREEN_TEXT_LIMIT = 4096
+
+
+def _service_text_with_rich_notice(text: str) -> str | None:
+    """
+    Полный текст notice отдельной строкой в служебном экране (ТЗ v3 §4.2).
+
+    None — вместе с notice текст не помещается в бюджет экрана (4096):
+    pending остаётся до следующего допустимого рендера, полное значение
+    и анонс не меняются. Строка идёт в конец текста — после ошибок экрана.
+    """
+    notice = announcement_controls.rich_info_notice_text()
+    candidate = f"{text}\n{notice}" if text else notice
+    if len(candidate) > SERVICE_SCREEN_TEXT_LIMIT:
+        return None
+    return candidate
+
+
 # Короткие технические коды журнала событий (этап B). `SCREEN_FIELD_INPUT`
 # повторяет код из `handlers/announcement_panel.py`: экран один и тот же,
 # а журнал должен оставаться сопоставимым по коду.
@@ -1367,24 +1424,38 @@ async def _render(
     keyboard: InlineKeyboardMarkup | None = None,
     *,
     contact_input: bool = False,
-) -> None:
+) -> bool:
     user_data = ctx.data(context)
     user_id = _user_id(update)
+    chat_id = ctx.chat(update).id
     if screen.screen_ref(user_data) is None:
         screen.hydrate_screen_ref(user_data, user_id)
-    await screen.render_screen(
+    # B3 (ТЗ v3 §4.2): pending ordinary→Rich — отдельной строкой в текущем
+    # служебном тексте, с бюджетом экрана 4096 (ошибки экрана выше него).
+    pending = rich_transition_notice.peek_pending(
+        user_data, actor_id=user_id, chat_id=chat_id
+    )
+    shown_text = text
+    if pending is not None and not pending.get("shown"):
+        shown_text = _service_text_with_rich_notice(text)
+        if shown_text is None:
+            pending = None
+    shown = await screen.render_screen(
         context,
         user_data,
-        ctx.chat(update).id,
-        text,
+        chat_id,
+        shown_text,
         keyboard,
         user_id=user_id,
         contact_input=contact_input,
     )
+    if shown and pending is not None and not pending.get("shown"):
+        _mark_rich_notice_shown(context, pending)
     # Poster 2.3 H1: ref экрана и режим ввода фиксируются одной записью.
     # Снимок нужен, чтобы после рестарта службы следующий текст продолжил шаг,
     # а не провалился в подсказку главного меню.
-    _remember_resume(user_id, user_data, ctx.chat(update).id, _ui(context))
+    _remember_resume(user_id, user_data, chat_id, _ui(context))
+    return bool(shown)
 
 
 async def _reanchor(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4196,6 +4267,13 @@ async def _show_announcement_controls(
     await dismiss_contact(update, context)
     chat_id = ctx.chat(update).id
     keyboard = _control_keyboard(details, instance)
+    pending_notice = _pending_rich_notice_for_instance(
+        update, context, details, instance
+    )
+    if pending_notice is not None:
+        keyboard = announcement_controls.with_rich_notice(
+            keyboard, instance.id
+        ) or keyboard
     if delivery.needs_control_panel(
         len(details.publication_photos),
         getattr(instance, "delivery_format", None),
@@ -4220,6 +4298,8 @@ async def _show_announcement_controls(
                 instance.id,
                 exc,
             )
+        else:
+            _mark_rich_notice_shown(context, pending_notice)
         return
     message_id = delivery.caption_message_id(instance.message_ids)
     if message_id is None:
@@ -4238,6 +4318,8 @@ async def _show_announcement_controls(
             instance.id,
             exc,
         )
+    else:
+        _mark_rich_notice_shown(context, pending_notice)
 
 
 async def _apply_field_list(
@@ -4267,6 +4349,13 @@ async def _apply_field_list(
         return False
     chat_id = ctx.chat(update).id
     keyboard = _field_list_keyboard(fields, instance.id, page)
+    pending_notice = _pending_rich_notice_for_instance(
+        update, context, details, instance
+    )
+    if pending_notice is not None:
+        keyboard = announcement_controls.with_rich_notice(
+            keyboard, instance.id
+        ) or keyboard
     if delivery.needs_control_panel(
         len(details.publication_photos),
         getattr(instance, "delivery_format", None),
@@ -4287,6 +4376,8 @@ async def _apply_field_list(
             )
         except Exception as exc:  # noqa: BLE001 — панель уже в чате
             logger.info("Список полей не показан в панели #%s: %s", instance.id, exc)
+        else:
+            _mark_rich_notice_shown(context, pending_notice)
         return True
     message_id = delivery.caption_message_id(instance.message_ids)
     if message_id is None:
@@ -4301,6 +4392,8 @@ async def _apply_field_list(
         )
     except Exception as exc:  # noqa: BLE001 — клавиатура анонса не критична
         logger.info("Список полей не показан у анонса #%s: %s", instance.id, exc)
+    else:
+        _mark_rich_notice_shown(context, pending_notice)
     return True
 
 
@@ -4920,9 +5013,20 @@ async def _show_field_input(
     ui["active_source"] = "field"
     ui["field_input"] = instance.id
     ui["field_input_view"] = view
-    shown = await announcement_field_input.apply_input_screen(
-        context.bot, ctx.chat(update).id, details, instance, field, view=view
+    pending_notice = _pending_rich_notice_for_instance(
+        update, context, details, instance
     )
+    shown = await announcement_field_input.apply_input_screen(
+        context.bot,
+        ctx.chat(update).id,
+        details,
+        instance,
+        field,
+        view=view,
+        rich_notice=pending_notice is not None,
+    )
+    if shown:
+        _mark_rich_notice_shown(context, pending_notice)
     if not shown:
         # Адрес сообщения/панели потерян: ввод показать некуда, «зависших»
         # состояний не оставляем — возвращаемся к списку полей.
@@ -7228,18 +7332,30 @@ async def _apply_immediately(
             new_id=instance.id,
             revision=int(fresh.revision),
         )
+    receipt = _build_delivery_receipt(
+        update,
+        fresh,
+        previous,
+        previous_format,
+        instance,
+        base_revision,
+    )
+    # B3 (ТЗ v3 §4.3): событие ordinary→Rich — только после доказанной
+    # регистрации экземпляра на подтверждённой доставке; подтверждённый
+    # обратный переход Rich→ordinary снимает событие этого маршрута.
+    _record_rich_transition(
+        context, draft_id=fresh.draft_id, receipt=receipt, instance=instance
+    )
+    if (
+        str(receipt.previous_format) == "rich"
+        and str(receipt.delivery_format) != "rich"
+    ):
+        _clear_rich_notice(context, draft_id=fresh.draft_id)
     return _ImmediateApplyResult(
         status=_ApplyStatus.APPLIED,
         details=fresh,
         instance=instance,
-        receipt=_build_delivery_receipt(
-            update,
-            fresh,
-            previous,
-            previous_format,
-            instance,
-            base_revision,
-        ),
+        receipt=receipt,
     )
 
 
@@ -7566,6 +7682,13 @@ async def _render_photo_mode(
     keyboard = _photo_mode_keyboard(
         details, instance, page, clear_confirm=clear_confirm
     )
+    pending_notice = _pending_rich_notice_for_instance(
+        update, context, details, instance
+    )
+    if pending_notice is not None:
+        keyboard = announcement_controls.with_rich_notice(
+            keyboard, instance.id
+        ) or keyboard
     chat_id = ctx.chat(update).id
     if delivery.needs_control_panel(total, getattr(instance, "delivery_format", None)):
         panel_id = instance.panel_message_id
@@ -7593,6 +7716,8 @@ async def _render_photo_mode(
             )
         except Exception as exc:  # noqa: BLE001 — панель уже в чате
             logger.info("Фото-режим не показан в панели #%s: %s", instance.id, exc)
+        else:
+            _mark_rich_notice_shown(context, pending_notice)
         return AW_PREVIEW
     message_id = delivery.caption_message_id(instance.message_ids)
     if message_id is None:
@@ -7607,6 +7732,8 @@ async def _render_photo_mode(
         )
     except Exception as exc:  # noqa: BLE001 — клавиатура анонса не критична
         logger.info("Фото-режим не показан у анонса #%s: %s", instance.id, exc)
+    else:
+        _mark_rich_notice_shown(context, pending_notice)
     if notice and not answered:
         await _photo_mode_notice(update, context, notice)
     return AW_PREVIEW
@@ -8495,7 +8622,7 @@ async def _promote_live_post(
     # активный архивируется. Для 2+ фото досылается одна панель управления.
     # Заменённые версии НЕ удаляются: они остаются архивными в истории.
     # Формат доставки — фактический формат признанного блока (ТЗ §11.2).
-    await _ensure_delivered_instance(
+    instance = await _ensure_delivered_instance(
         context.bot,
         ctx.chat(update).id,
         details.draft_id,
@@ -8504,6 +8631,31 @@ async def _promote_live_post(
         fingerprint=current,
         format=live_format,
     )
+    # B3 (ТЗ v3 §4.3): live-событие ordinary→Rich переносится на
+    # зарегистрированный экземпляр; event_key и отметка показа сохраняются.
+    pending = rich_transition_notice.peek_pending(
+        _pending_user_data(context),
+        actor_id=_user_id(update),
+        chat_id=ctx.chat(update).id,
+        draft_id=int(details.draft_id),
+        kind=rich_transition_notice.KIND_LIVE,
+    )
+    if instance is not None and pending is not None:
+        _promote_pending_rich_notice(
+            context,
+            draft_id=int(details.draft_id),
+            event_key=str(pending["event_key"]),
+            instance=instance,
+            message_ids=instance.message_ids,
+            revision=int(promoted.revision),
+        )
+        if not pending.get("shown"):
+            # Ещё не показанное уведомление — на клавиатуру нового
+            # экземпляра штатным рендером управления; показ отметится
+            # только после подтверждённой правки.
+            await _show_announcement_controls(
+                update, context, promoted, instance=instance
+            )
     return promoted
 
 
