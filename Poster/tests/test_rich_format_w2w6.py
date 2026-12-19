@@ -319,6 +319,302 @@ class RichInPlaceEditTests(unittest.TestCase):
         )
 
 
+# --- B1 (ТЗ v3 §2): смена формата не выбрасывает автора на «Мои анонсы» -----
+
+
+class RichFormatSwitchNavigationTests(unittest.TestCase):
+    """
+    B1: PHOTO→RICH→PHOTO→RICH через правку описания сохраняет редактор.
+
+    Красная база: `_save_field_input_value` возвращал `_return_to_field_list`
+    со СТАРЫМ (уже архивным) instance.id → `_render_field_list` открывал
+    HOME («📂 Мои анонсы») вместо списка полей нового экземпляра.
+    """
+
+    LONG_VALUE = "а" * 1600  # > 1024 (порог с фото) → RICH
+    SHORT_VALUE = "Коротко"
+
+    @staticmethod
+    def _home_count(h) -> int:
+        marker = cat.text("buttons.main.announcements")
+        return sum(marker in t for t in h.screen_texts())
+
+    @staticmethod
+    def _field_buttons(h) -> list[tuple[str, str]]:
+        out = []
+        for _label, data in h.live_buttons():
+            if data and data.startswith(("anf_sel:", "anf_page:")):
+                out.append((data, data))
+        return out
+
+    @staticmethod
+    def _instances(h, draft_id: int):
+        from sqlalchemy import text as sql_text
+
+        with h.session_factory() as session:
+            return session.execute(
+                sql_text(
+                    "SELECT id, status, generation, delivery_format "
+                    "FROM announcement_instances WHERE draft_id = :d "
+                    "ORDER BY id"
+                ),
+                {"d": int(draft_id)},
+            ).all()
+
+    @scenario_test
+    async def test_format_switch_keeps_editor_and_no_home(self, h) -> None:
+        """§5.1.1: короткий PHOTO → длинное описание → RICH и обратно."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=self.SHORT_VALUE)
+        await h.photo("rich-photo")
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_progress.get("format"), "photo")
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "photo")
+        homes_before = self._home_count(h)
+
+        # «Текстовые поля» → «Описание» → длинное значение (→ RICH).
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        selected = [
+            data
+            for _l, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected, f"нет списка полей: {h.live_buttons()}")
+        await h.callback(selected[0])
+        await h.text(self.LONG_VALUE)
+
+        # B1: тот же редактор — список полей НОВОГО экземпляра, без HOME.
+        self.assertEqual(
+            self._home_count(h),
+            homes_before,
+            "лишний HOME («Мои анонсы») при смене формата",
+        )
+        rich = _only_active(h, draft.id)
+        self.assertEqual(rich.delivery_format, "rich")
+        self.assertGreater(rich.generation, instance.generation)
+        buttons = self._field_buttons(h)
+        self.assertTrue(buttons, "редактор не показан после перехода в RICH")
+        for data, _ in buttons:
+            self.assertEqual(
+                int(data.split(":")[1]),
+                rich.id,
+                f"кнопка {data} адресована не новому экземпляру",
+            )
+        rows = self._instances(h, draft.id)
+        archived = [r for r in rows if r[1] != "active"]
+        self.assertTrue(any(r[0] == instance.id for r in archived), "старый не архивен")
+
+        # Обратно: короткое описание → PHOTO.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, rich.id))
+        selected2 = [
+            data
+            for _l, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        self.assertTrue(selected2, f"нет списка полей после RICH: {h.live_buttons()}")
+        await h.callback(selected2[0])
+        await h.text(self.SHORT_VALUE)
+        self.assertEqual(
+            self._home_count(h),
+            homes_before,
+            "лишний HOME при обратном переходе в PHOTO",
+        )
+        photo = _only_active(h, draft.id)
+        self.assertEqual(photo.delivery_format, "photo")
+        self.assertGreater(photo.generation, rich.generation)
+        for data, _ in self._field_buttons(h):
+            self.assertEqual(int(data.split(":")[1]), photo.id)
+
+        # И снова длинное → RICH: повторяемость пути.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, photo.id))
+        selected3 = [
+            data
+            for _l, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        await h.callback(selected3[0])
+        await h.text(self.LONG_VALUE)
+        self.assertEqual(
+            self._home_count(h),
+            homes_before,
+            "лишний HOME при повторном переходе в RICH",
+        )
+        rich2 = _only_active(h, draft.id)
+        self.assertEqual(rich2.delivery_format, "rich")
+        for data, _ in self._field_buttons(h):
+            self.assertEqual(int(data.split(":")[1]), rich2.id)
+
+        # Все три замены доставлены и видны в истории как отдельные версии.
+        rows = self._instances(h, draft.id)
+        self.assertEqual(len([r for r in rows if r[1] == "active"]), 1)
+        self.assertEqual(len(rows), 4, "промежуточные версии потеряны")
+
+
+# --- B3 (ТЗ v3 §4): уведомление о переходе в расширенный формат --------------
+
+
+class RichTransitionNoticeTests(unittest.TestCase):
+    """
+    B3: ровно одно уведомление при ordinary→Rich, ноль при обратном.
+
+    Красная база: механизм уведомления отсутствует — ни события перехода,
+    ни строки в служебном экране, ни кнопки на управлении готового Rich.
+
+    Уведомление (ТЗ §1): «ℹ️ Пост автоматически переведён в расширенный
+    формат.» — не часть публикуемого HTML, отдельного сообщения нет; на
+    готовом Rich — временная верхняя строка существующей клавиатуры
+    (`anp_rich_info:<instance_id>`, ТЗ §4.4).
+    """
+
+    NOTICE_TEXT = "ℹ️ Пост автоматически переведён в расширенный формат."
+    LONG_VALUE = "а" * 1600  # > 1024 (порог с фото) → RICH
+    SHORT_VALUE = "Коротко"
+
+    @staticmethod
+    def _selected(h) -> str:
+        selected = [
+            data
+            for _l, data in h.live_buttons()
+            if data and data.startswith("anf_sel:")
+        ]
+        assert selected, f"нет списка полей: {h.live_buttons()}"
+        return selected[0]
+
+    @staticmethod
+    def _notice_buttons(h) -> list[tuple[str, str]]:
+        return [
+            (label, data)
+            for label, data in h.live_buttons()
+            if data and data.startswith("anp_rich_info:")
+        ]
+
+    @scenario_test
+    async def test_notice_once_per_ordinary_to_rich(self, h) -> None:
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=self.SHORT_VALUE)
+        await h.photo("rich-photo")
+        instance = _only_active(h, draft.id)
+        self.assertEqual(instance.delivery_format, "photo")
+        self.assertEqual(self._notice_buttons(h), [], "уведомление до смены формата")
+
+        # PHOTO → RICH: ровно одно уведомление, адресованное новому экземпляру.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, instance.id))
+        await h.callback(self._selected(h))
+        await h.text(self.LONG_VALUE)
+        rich = _only_active(h, draft.id)
+        self.assertEqual(rich.delivery_format, "rich")
+        notices = self._notice_buttons(h)
+        self.assertEqual(len(notices), 1, f"одно уведомление: {notices}")
+        self.assertEqual(notices[0][0], self.NOTICE_TEXT)
+        self.assertEqual(notices[0][1], f"anp_rich_info:{rich.id}")
+        # Уведомление не часть публикуемого HTML (ТЗ §5.1.1).
+        for record in h.bot.rich_records:
+            self.assertNotIn(self.NOTICE_TEXT, repr(record.get("rich_message")))
+
+        # Обратно RICH → PHOTO: уведомления нет.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, rich.id))
+        await h.callback(self._selected(h))
+        await h.text(self.SHORT_VALUE)
+        photo = _only_active(h, draft.id)
+        self.assertEqual(photo.delivery_format, "photo")
+        self.assertEqual(
+            self._notice_buttons(h), [], "уведомление при обратном переходе"
+        )
+
+        # Снова ordinary → Rich: уведомление появляется вновь.
+        await h.callback(controls.panel_callback(controls.ACTION_DATA, photo.id))
+        await h.callback(self._selected(h))
+        await h.text(self.LONG_VALUE)
+        rich2 = _only_active(h, draft.id)
+        self.assertEqual(rich2.delivery_format, "rich")
+        notices2 = self._notice_buttons(h)
+        self.assertEqual(len(notices2), 1, "повторный ordinary→Rich уведомляет вновь")
+        self.assertEqual(notices2[0][1], f"anp_rich_info:{rich2.id}")
+
+    @scenario_test
+    async def test_live_ordinary_finalize_to_rich_notifies(self, h) -> None:
+        """Прямая финализация ordinary live (текст без фото) уведомляет."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=self.LONG_VALUE)
+        # Live-блок ещё обычный: 1600 < 4096 (порог без фото), фото нет.
+        stored_live = _stored(h, draft.id)
+        self.assertTrue(stored_live.live_message_ids, "живой блок сохранён")
+        self.assertFalse(
+            [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id],
+            "live-блок ещё не Rich",
+        )
+
+        await h.photo("live-photo")
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_status, "sent")
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
+        rich_inst = _only_active(h, draft.id)
+        self.assertEqual(rich_inst.delivery_format, "rich")
+        notices = self._notice_buttons(h)
+        self.assertEqual(len(notices), 1, f"уведомление после финализации: {notices}")
+        self.assertEqual(notices[0][1], f"anp_rich_info:{rich_inst.id}")
+
+    def test_promoted_live_notice_keeps_event_key_and_shown(self) -> None:
+        """Перенос live→instance с новыми ID не начинает показ заново."""
+        from types import SimpleNamespace
+        from typing import Any
+
+        import handlers.announcement_wizard as wizard
+        import handlers.rich_transition_notice as notice
+
+        user_data: dict = {}
+        context: Any = SimpleNamespace(user_data=user_data)
+        old_key = notice.record_transition(
+            user_data,
+            actor_id=1,
+            chat_id=2,
+            draft_id=3,
+            kind=notice.KIND_LIVE,
+            message_ids=[10, 11],
+            revision=4,
+        )
+        notice.mark_shown(user_data, old_key)
+        notice.promote_to_instance(
+            user_data,
+            event_key=old_key,
+            instance_id=7,
+            generation=2,
+            message_ids=[20],
+            revision=5,
+        )
+        receipt = SimpleNamespace(
+            actor_id=1,
+            chat_id=2,
+            final_revision=5,
+            previous_format="text",
+            delivery_format="rich",
+            message_ids=(20,),
+        )
+        instance = SimpleNamespace(id=7, generation=2, message_ids=(20,))
+        key = wizard._record_rich_transition(
+            context, draft_id=3, receipt=receipt, instance=instance
+        )
+        self.assertEqual(key, old_key)
+        record = user_data[notice.PENDING_KEY]
+        self.assertTrue(record["shown"], "отметка показа сохраняется")
+        self.assertEqual(record["message_ids"], [20])
+
+    @scenario_test
+    async def test_first_rich_live_finalize_no_notice(self, h) -> None:
+        """Первый показ сразу Rich (5475 > 4096 → live уже Rich) — не смена."""
+        await h.text("/start")
+        draft = await _to_photo_step(h, content="[main]", value=E2E_LONG_VALUE)
+        self.assertTrue(
+            [r for r in h.bot.rich_records if r["chat_id"] == h.chat_id],
+            "live-блок уже Rich без фото",
+        )
+        await h.photo("rich-photo")
+        stored = _stored(h, draft.id)
+        self.assertEqual(stored.publication_progress.get("format"), "rich")
+        self.assertEqual(self._notice_buttons(h), [], "первый Rich — не смена формата")
+
+
 # --- приёмка поля и правка на месте -----------------------------------------
 
 

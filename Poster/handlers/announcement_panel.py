@@ -191,6 +191,14 @@ async def handle_panel_callback(
         await _stale_answer(update)
         return
 
+    if action == announcement_controls.ACTION_RICH_INFO:
+        # Уведомление ordinary→Rich (ТЗ v3 §4.4): после проверок владения,
+        # но ДО любых side effects — только `query.answer` полным текстом.
+        # Состояние, кнопки и данные не меняются; устаревшая/чужая кнопка
+        # отвергнута выше общим способом (§32).
+        await wizard._answer(update, announcement_controls.rich_info_notice_text())
+        return
+
     # Журнал событий (этап B): только техническое действие и id экземпляра.
     # Содержимое анонса и значения полей сюда не попадают.
     _event(

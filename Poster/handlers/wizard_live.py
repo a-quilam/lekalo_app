@@ -57,6 +57,7 @@ from delivery import (
     media_batches,
     send_announcement_post,
 )
+from handlers import rich_transition_notice
 from models import AnnouncementDraft
 from rich_message import edit_rich_message
 from template_compiler import render_announcement
@@ -77,10 +78,6 @@ logger = logging.getLogger(__name__)
 # отключено.
 LIVE_STATE_KEY = "announcement_live_state"
 LIVE_PROGRESS_KEY = "announcement_live_progress"
-
-# Ключ notification-флага (ТЗ §13): уведомление о переходе в Rich Message
-# показывается один раз на черновик, при обратном переходе снимается.
-RICH_NOTICE_KEY = "announcement_rich_notice_draft_id"
 
 
 @dataclass(frozen=True)
@@ -234,29 +231,12 @@ def shown_file_ids(
     return tuple(str(item) for item in stored)
 
 
-def _notify_rich_transition(
-    user_data: dict | None, new_format: AnnouncementFormat, *, was_regular: bool
-) -> None:
-    """
-    Отмечает переход обычного формата → Rich Message (ТЗ §13).
-
-    Уведомление показывает вызывающий слой (служба interface), когда в
-    ответе есть активность; здесь только переключается флаг: он ставится
-    при реальном переходе из известного обычного формата в RICH и снимается
-    при возврате в обычный формат, поэтому повторные правки уже расширенного
-    анонса не уведомляют, а новый переход из обычного формата может
-    уведомить снова.
-    """
-    if user_data is None:
-        return
-    if new_format is AnnouncementFormat.RICH and was_regular:
-        user_data[RICH_NOTICE_KEY] = True
-    elif new_format is not AnnouncementFormat.RICH:
-        user_data.pop(RICH_NOTICE_KEY, None)
-
-
 def shown_live_format(
-    user_data: dict | None, *, draft_id: int, message_ids: tuple[int, ...]
+    user_data: dict | None,
+    *,
+    draft_id: int,
+    message_ids: tuple[int, ...],
+    session_factory=None,
 ) -> AnnouncementFormat | None:
     """
     Формат сообщения, реально показанного в блоке (None — неизвестен).
@@ -278,7 +258,11 @@ def shown_live_format(
                 return None
     # БД: формат пишется тем же UPDATE, что и адреса, поэтому совпадение
     # адресов делает формат достоверным.
-    factory_format = _persisted_live_format(draft_id=draft_id, message_ids=message_ids)
+    factory_format = _persisted_live_format(
+        draft_id=draft_id,
+        message_ids=message_ids,
+        session_factory=session_factory,
+    )
     return factory_format
 
 
@@ -322,14 +306,16 @@ def _persist_ids(
     live_format: AnnouncementFormat | None = None,
     live_photos: tuple[str, ...] | None = None,
     live_fingerprint: str | None = None,
-) -> tuple[int, ...]:
+) -> tuple[tuple[int, ...], bool]:
     """
     Пишет подтверждённые адреса в БД вместе с метаданными показанного блока
     (формат, состав фото, отпечаток) ОДНИМ UPDATE (ТЗ §11.1).
 
     Сбой записи не отменяет уже показанный пользователю блок: он остаётся
     в чате, а следующий ответ попробует сохранить адреса снова. Возвращается
-    актуальный набор (при сбое — переданный).
+    пара: актуальный набор адресов (при сбое — переданный) и признак
+    успешной фиксации (`False` — запись не прошла; переданные адреса сами
+    по себе записью не являются).
     """
     factory = session_factory or SessionLocal
     try:
@@ -348,8 +334,51 @@ def _persist_ids(
             )
     except AnnouncementError as exc:
         logger.info("Не удалось сохранить адреса живого блока #%s: %s", draft_id, exc)
-        return message_ids
-    return tuple(updated.live_message_ids)
+        return message_ids, False
+    return tuple(updated.live_message_ids), True
+
+
+def _sync_rich_transition_event(
+    user_data: dict | None,
+    *,
+    actor_id: int,
+    chat_id: int,
+    draft_id: int,
+    revision: int | None,
+    new_format: AnnouncementFormat,
+    persisted_ids: tuple[int, ...],
+    previous_format: AnnouncementFormat | None,
+    session_factory=None,  # noqa: ARG001 — единая сигнатура точек интеграции
+) -> None:
+    """
+    Ведёт pending-уведомление ordinary→Rich после ПОДТВЕРЖДЁННОЙ фиксации
+    живого блока (ТЗ v3 §4.2).
+
+    Прежний формат здесь уже достоверен: `shown_live_format` вернул его по
+    набору адресов, совпадающему с зафиксированными. Первый показ сразу
+    Rich / неизвестный прежний формат (рестарт) и повтор Rich→Rich — не
+    переход ordinary→Rich, события нет. Подтверждённый возврат в обычный
+    формат снимает pending-запись маршрута.
+    """
+    if user_data is None:
+        return
+    if new_format is AnnouncementFormat.RICH:
+        if previous_format is None or previous_format is AnnouncementFormat.RICH:
+            return
+        rich_transition_notice.record_transition(
+            user_data,
+            actor_id=actor_id,
+            chat_id=chat_id,
+            draft_id=draft_id,
+            kind=rich_transition_notice.KIND_LIVE,
+            message_ids=persisted_ids,
+            revision=revision,
+        )
+        return
+    if previous_format is AnnouncementFormat.RICH:
+        rich_transition_notice.clear_for_route(
+            user_data, actor_id=actor_id, chat_id=chat_id, draft_id=draft_id
+        )
 
 
 def _is_not_modified(exc: BaseException) -> bool:
@@ -473,7 +502,12 @@ async def sync_live_block(
     fingerprint = delivery_fingerprint(text, file_ids)
     ids = tuple(known_ids)
     can_edit = bool(ids) and not force_recreate
-    shown_format = shown_live_format(user_data, draft_id=draft_id, message_ids=ids)
+    shown_format = shown_live_format(
+        user_data,
+        draft_id=draft_id,
+        message_ids=ids,
+        session_factory=session_factory,
+    )
     shown = (
         shown_file_ids(user_data, draft_id=draft_id, message_ids=ids)
         if can_edit
@@ -570,17 +604,6 @@ async def sync_live_block(
                 exc,
             )
 
-    # Уведомление §13 — только при РЕАЛЬНОМ переходе обычный → Rich: если
-    # прежний формат был обычным (и известен), а новый план — RICH. Первый
-    # показ (shown_format is None) и Rich → Rich не уведомляют; возврат в
-    # обычный формат снимает флаг.
-    _notify_rich_transition(
-        user_data,
-        plan.format,
-        was_regular=(
-            shown_format is not None and shown_format is not AnnouncementFormat.RICH
-        ),
-    )
     progress: dict | None = None
     if user_data is not None:
         stored = user_data.get(LIVE_PROGRESS_KEY)
@@ -593,7 +616,9 @@ async def sync_live_block(
 
     def _on_progress(snapshot: dict) -> None:
         # Частичная отправка: фиксируем подтверждённые адреса, чтобы после
-        # сбоя не отправлять их второй раз в этой сессии.
+        # сбоя не отправлять их второй раз в этой сессии. Метаданные формата
+        # здесь не пишутся: событие перехода ставится только после полной
+        # подтверждённой фиксации (см. ниже).
         confirmed = tuple(int(mid) for mid in snapshot.get("ids") or [])
         if confirmed:
             _persist_ids(
@@ -626,7 +651,7 @@ async def sync_live_block(
             # Формат не подтверждён: остаётся прежним (если был известен).
             format=shown_format,
         )
-    stored_ids = _persist_ids(
+    stored_ids, persisted = _persist_ids(
         telegram_user_id=telegram_user_id,
         draft_id=draft_id,
         message_ids=new_ids,
@@ -636,11 +661,35 @@ async def sync_live_block(
         live_photos=file_ids,
         live_fingerprint=fingerprint,
     )
+    if not persisted:
+        # CAS не подтверждён (например, проиграна гонка revision): блок в
+        # чате остаётся, но фиксация формата/адресов не наша — событие
+        # перехода не ставится и более новая версия не удаляется.
+        return LiveBlock(
+            message_ids=new_ids,
+            text=text,
+            replaced=0,
+            photo_count=len(file_ids),
+            fingerprint=fingerprint,
+            file_ids=file_ids,
+            format=plan.format,
+        )
     replaced = [old for old in ids if old not in stored_ids]
     if replaced:
         await _delete_old(bot, chat_id, tuple(replaced))
     if user_data is not None:
         user_data.pop(LIVE_PROGRESS_KEY, None)
+    _sync_rich_transition_event(
+        user_data,
+        actor_id=telegram_user_id,
+        chat_id=chat_id,
+        draft_id=draft_id,
+        revision=revision,
+        new_format=plan.format,
+        persisted_ids=stored_ids,
+        previous_format=shown_format,
+        session_factory=session_factory,
+    )
     return LiveBlock(
         message_ids=stored_ids,
         text=text,

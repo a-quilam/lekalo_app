@@ -538,6 +538,7 @@ async def apply_input_screen(
     field: AnnouncementFieldState,
     *,
     view: CalendarView | None = None,
+    rich_notice: bool = False,
 ) -> bool:
     """
     Показывает клавиатуру ввода на СУЩЕСТВУЮЩЕМ управлении анонса.
@@ -546,11 +547,19 @@ async def apply_input_screen(
     меняются); 2+ фото — `editMessageText` единственной панели. Новое
     сообщение не отправляется ни в одном случае.
 
+    `rich_notice` — добавить верхнюю временную строку уведомления
+    ordinary→Rich (ТЗ v3 §4.4); отметку показа ставит вызывающий слой
+    только после `True`.
+
     `True` — экран обновлён; `False` — не нашлось адреса или Telegram
     отказал. Отказ не ломает сценарий: данные не тронуты, повторное нажатие
     кнопки списка покажет ввод снова.
     """
     keyboard = input_keyboard(field, instance.id, view=view)
+    if rich_notice:
+        keyboard = (
+            announcement_controls.with_rich_notice(keyboard, instance.id) or keyboard
+        )
     if delivery.needs_control_panel(
         len(details.publication_photos),
         getattr(instance, "delivery_format", None),

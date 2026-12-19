@@ -1623,6 +1623,8 @@ DEFAULTS: dict[str, str] = {
     "templates.value_block.tolko_probely": "— только пробелы —",
     # --- Конструктор анонса --------------------------------------------
     "wizard.add_extra.kirpichik_dobavlen": "Не удалось добавить поле.",
+    "wizard.apply.upravlenie_ne_vosstanovleno": "Анонс доставлен, но не удалось восстановить управление. Откройте его заново.",
+    "wizard.rich_transition.notice": "ℹ️ Пост автоматически переведён в расширенный формат.",
     "wizard.add_extra.kirpichik_dobavlen_zadayte": "Поле добавлено. Заполните его или пропустите.",
     "wizard.build.pusto": "пусто",
     "wizard.build.znachenie": "{number}. {title}: {shown}",

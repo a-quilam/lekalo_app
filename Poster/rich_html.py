@@ -6,9 +6,10 @@
 в обычное сообщение всегда идёт от исходного канонического HTML.
 
 Вход — доверенный канонический HTML: теги уже проверены allow-листом
-`utils/tg_html.py`, текст узлов экранирован. Выход — Rich HTML: явные
-`<p>`/`<br>` вместо `\n` (ТЗ §6.2), переоткрытие форматирования на границах
-абзацев (ТЗ §6.3.5), медиа-префикс только из доверенного списка фотографий.
+`utils/tg_html.py`, текст узлов экранирован. Выход — Rich HTML: один `<p>`
+на непрерывный inline-участок, каждый исходный перенос — явный `<br>` в
+своей позиции (ТЗ §3.1), переоткрытие форматирования после границ (ТЗ
+§6.3.5), медиа-префикс только из доверенного списка фотографий.
 
 Пользовательский текст, похожий на разметку (`<tg-button>`, `<script>`,
 `<img>`, `<tg-collage>`), в каноническом HTML уже экранирован как сущности —
@@ -113,102 +114,93 @@ def _tokenize(canonical_html: str) -> list[tuple]:
     return tokenizer.events
 
 
-def _split_lines(events: list[tuple]) -> list[list[tuple]]:
+def _newline_events(events: list[tuple]) -> list[tuple]:
     """
-    Делит поток событий на строки по `\n` текстовых узлов.
+    Текстовые узлы → события с явным переносом (ТЗ §3.1).
 
-    Канонический HTML собирается построчно (template_compiler.py ~700–770):
-    `\n` — разделитель строк, а форматирование МОЖЕТ пересекать `\n` внутри
-    тега — поэтому деление идёт по событиям, а не по сырому тексту.
-
-    Внутри `<pre>` переносы — часть содержимого: текст не делится, весь блок
-    остаётся в одной строке-корзине (raw-режим сборщика).
+    Каждый исходный `\\n` текстового узла вне `<pre>` материализуется
+    отдельным событием ``("newline",)`` в своей позиции; внутри `<pre>`
+    переносы — часть содержимого и проходят как есть. Второй перенос из
+    void-тегов не возникает: break вводят только текстовые узлы
+    (`_Tokenizer` не порождает событий из `<br>`).
     """
-    lines: list[list[tuple]] = [[]]
+    result: list[tuple] = []
     pre_depth = 0
     for ev in events:
         kind = ev[0]
         if kind == "open" and ev[1] == "pre":
             pre_depth += 1
-            lines[-1].append(ev)
+            result.append(ev)
             continue
         if kind == "close" and ev[1] == "pre":
             pre_depth = max(0, pre_depth - 1)
-            lines[-1].append(ev)
+            result.append(ev)
             continue
-        if kind == "text" and pre_depth == 0 and "\n" in ev[1]:
+        if kind == "text" and pre_depth == 0:
             for idx, part in enumerate(ev[1].split("\n")):
                 if idx:
-                    lines.append([])  # перенос строки → следующая строка
+                    result.append(("newline",))
                 if part:
-                    lines[-1].append(("text", part))
+                    result.append(("text", part))
             continue
-        lines[-1].append(ev)
-    return lines
-
-
-def _line_is_blank(line: list[tuple]) -> bool:
-    """Строка без видимого текста (теги без текста пустоту не создают)."""
-    return not any(ev[0] == "text" and not _is_blank(ev[1]) for ev in line)
-
-
-def _line_opens_block(line: list[tuple]) -> bool:
-    """Первое содержательное событие строки — открытие блочного элемента.
-
-    Для ленивого межстрочного <br>: если строка начинается блочным
-    элементом (`<pre>`/`<blockquote>`), сам блок служит разделителем и
-    дополнительный `<br>` не нужен (иначе получалось `<p>до<br></p>`).
-    """
-    for ev in line:
-        kind = ev[0]
-        if kind == "open":
-            return ev[1] in _BLOCK_TAGS
-        if kind == "text" and not _is_blank(ev[1]):
-            return False
-        # close-события и чистый пробел ответа не меняют: сканируем дальше
-    return False
+        result.append(ev)
+    return result
 
 
 class _Assembler:
     """
-    Сборка Rich HTML из строк событий.
+    Сборка Rich HTML из потока событий (ТЗ §3.1, детерминированная).
 
-    Правила (ТЗ §6.2, детерминированные):
+    Стратегия «одного ``<p>``»: один абзац на непрерывный inline-участок
+    между настоящими блочными элементами; каждый исходный перенос
+    материализуется ``<br>`` в своей позиции («пустая строка» — два
+    соседних ``<br>``). Отложенные события (переносы, открывающие и
+    закрывающие теги) воспроизводятся строго в исходном порядке при
+    следующем содержательном событии: текст после ``</b>`` не становится
+    жирным, тег на пустой строке не теряется (§3.1 п.1).
 
-    - абзац = максимальный прогон непустых строк, склеенный `<br>`;
-    - один пустой интервал между контентом = граница абзаца;
-    - каждый ДОПОЛНИТЕЛЬНЫЙ пустой интервал = ведущий `<br>` следующего
-      абзаца (исходное количество переносов сохраняется);
-    - форматирование, пересекающее границу абзаца, закрывается на флашe и
-      переоткрывается в начале следующего абзаца (ТЗ §6.3.5);
-    - внутри `<blockquote>` переносы → `<br>` (без вложенных `<p>`);
-    - содержимое `<pre>` проходит как есть (переносы литеральны);
-    - начальные/конечные пустые строки не переносятся в результат.
+    Границы настоящих блоков (§3.2 P1): структурный переход поглощает один
+    исходный перенос, каждый ДОПОЛНИТЕЛЬНЫЙ пустой интервал между блоками —
+    отдельный ``<p><br></p>`` (N=0/1 — без spacer'ов, §3.1 п.3).
+
+    ``<pre>`` — raw-режим: содержимое как есть, переносы литеральны.
+    ``<blockquote>`` — каждый перенос один ``<br>``; строчный стек,
+    пересекающий границу абзаца или блока, закрывается и переоткрывается
+    (§3.1 п.2). Начальные/конечные пустые строки не переносятся в результат
+    (внешний trim); абзац без видимого текста не создаётся.
     """
 
     def __init__(self) -> None:
         self.out: list[str] = []
         self.paragraph: list[str] = []
         self.paragraph_open = False
-        # Строчные теги, открытые прямо сейчас (внутри текущего абзаца/цитаты).
+        self.paragraph_has_text = False
+        # Строчные теги, открытые прямо сейчас (внутри текущего абзаца).
         self.open_stack: list[tuple[str, tuple]] = []
         # Стек, переживший границу абзаца или блока: закрыт, но будет
-        # переоткрыт (форматирование через пустую строку / вокруг блока).
+        # переоткрыт в начале следующего абзаца.
         self.carried: list[tuple[str, tuple]] = []
-        self.empty_run = 0  # пустые строки между двумя содержательными
+        # Отложенные события текущего inline-участка (переносы и теги,
+        # §3.1 п.3): воспроизводятся в исходном порядке при следующем
+        # содержательном событии или учитываются на границе блока.
+        self.pending: list[tuple] = []
+        self.saw_content = False  # видимый контент уже выводился (внешний trim)
+        self.after_block = False  # только что закрылся настоящий блок
         self.quote_depth = 0
         self.quote_attrs: tuple = ()
         self.quote_buffer: list[str] = []
-        self.quote_has_content = False
         self.pre_depth = 0
 
-    # —— вспомогательные ——————————————————————————————————————————————
+    # —— вспомогательные ———————————————————————————————————————
 
     def _emit(self, piece: str) -> None:
         (self.quote_buffer if self.quote_depth else self.paragraph).append(piece)
 
     def _emit_text(self, text: str) -> None:
         self._emit(_escape_text(text))
+        if not _is_blank(text):
+            self.saw_content = True
+            self.paragraph_has_text = True
 
     def _emit_open(self, tag: str, attrs: tuple) -> None:
         self._emit(f"<{tag}{_render_attrs(attrs)}>")
@@ -220,27 +212,29 @@ class _Assembler:
         for tag, _attrs in reversed(self.open_stack):
             self._emit_close(tag)
 
-    def _flush_paragraph(self) -> None:
-        if not self.paragraph_open:
+    def _open_paragraph(self) -> None:
+        """Открыть абзац, переоткрыв переносимый строчный стек."""
+        if self.paragraph_open:
             return
-        self._close_stack()
-        if self.paragraph:
-            # Пустой абзац (например, перед открытием блочного элемента)
-            # не создаёт элемента: границей служит сам блок.
-            self.out.append("<p>" + "".join(self.paragraph) + "</p>")
-        self.carried = list(self.open_stack)
-        self.open_stack = []
-        self.paragraph = []
-        self.paragraph_open = False
-
-    def _start_paragraph(self, padding_breaks: int) -> None:
-        if padding_breaks > 0:
-            self.paragraph.append("<br>" * padding_breaks)
         for tag, attrs in self.carried:
             self._emit_open(tag, attrs)
             self.open_stack.append((tag, attrs))
         self.carried = []
         self.paragraph_open = True
+
+    def _flush_paragraph(self) -> None:
+        if not self.paragraph_open:
+            return
+        self._close_stack()
+        if self.paragraph_has_text:
+            self.out.append("<p>" + "".join(self.paragraph) + "</p>")
+        # Абзац без видимого текста (только теги/пробельные узлы) элемента
+        # не создаёт — контракт пустой подписи и внешний trim сохраняются.
+        self.carried = list(self.open_stack)
+        self.open_stack = []
+        self.paragraph = []
+        self.paragraph_open = False
+        self.paragraph_has_text = False
 
     def _close_inline(self, tag: str) -> None:
         """Закрытие строчного тега с автокоррекцией вложенности.
@@ -264,70 +258,138 @@ class _Assembler:
             self._emit_open(reopened_tag, attrs)
             self.open_stack.append((reopened_tag, attrs))
 
-    # —— события ———————————————————————————————————————————————————————
+    # —— отложенные события (§3.1 п.3) —————————————————————————
 
-    def _emit_events(self, line: list[tuple]) -> None:
-        for ev in line:
-            kind = ev[0]
-            if self.pre_depth > 0:
-                # Raw-режим: содержимое <pre> как есть (переносы литеральны).
-                if kind == "open":
-                    tag = ev[1]
-                    self.out_and_quote_safe_open(tag, ev[2])
-                elif kind == "close":
-                    self.out.append(f"</{ev[1]}>")
-                    if ev[1] == "pre":
-                        self.pre_depth -= 1
+    def _replay_pending(self) -> None:
+        """Воспроизвести отложенные события в исходном порядке."""
+        pending, self.pending = self.pending, []
+        for ev in pending:
+            if ev[0] == "newline":
+                if self.quote_depth:
+                    self.quote_buffer.append("<br>")
                 else:
-                    self.out.append(_escape_text(ev[1]))
-                continue
-            if kind == "open":
-                self._handle_open(ev[1], ev[2])
-            elif kind == "close":
-                self._handle_close(ev[1])
+                    self._open_paragraph()
+                    self.paragraph.append("<br>")
+            elif ev[0] == "open":
+                self._open_paragraph()
+                if ev[1] in _VOID_TAGS:
+                    self._emit(f"<{ev[1]}{_render_attrs(ev[2])}/>")
+                else:
+                    self._emit_open(ev[1], ev[2])
+                    self.open_stack.append((ev[1], ev[2]))
             else:
-                self._emit_text(ev[1])
+                self._close_inline(ev[1])
 
-    def out_and_quote_safe_open(self, tag: str, attrs: tuple) -> None:
-        """Открытие тега в raw-режиме (внутри <pre>): passthrough в выход."""
-        self.out.append(f"<{tag}{_render_attrs(attrs)}>")
-
-    def _handle_open(self, tag: str, attrs: tuple) -> None:
-        if tag in _VOID_TAGS:
-            # void: самозакрывающийся, в стек не идёт
-            self._emit(f"<{tag}{_render_attrs(attrs)}/>")
+    def _before_content(self) -> None:
+        """Подготовка к содержательному событию (текст, тег, void)."""
+        if not self.pending:
+            self.after_block = False
             return
-        if tag in _BLOCK_TAGS:
-            # Граница блочного элемента: межстрочный <br> перед ним не
-            # материализуется (решается в assemble через _line_opens_block) —
-            # разделителем служит сам блок.
-            if tag == "blockquote":
-                self._flush_paragraph()
-                self.quote_depth += 1
-                self.quote_attrs = attrs
-                self.quote_buffer = []
-                self.quote_has_content = False
+        if not self.saw_content:
+            # Внешний trim: ведущие пустые строки не переносятся в
+            # результат; теги на них не теряются (проиграются дальше).
+            self.pending = [ev for ev in self.pending if ev[0] != "newline"]
+            if not self.pending:
+                self.after_block = False
                 return
-            # pre: raw-режим начинается с этого тега
-            self._flush_paragraph()
-            self.pre_depth += 1
-            self.out.append(f"<{tag}{_render_attrs(attrs)}>")
+        if self.after_block and all(ev[0] == "newline" for ev in self.pending):
+            # block → inline (§3.1 п.3): переход поглощает один перенос,
+            # каждый дополнительный — отдельный spacer (§3.2 P1).
+            for _ in range(len(self.pending) - 1):
+                self.out.append("<p><br></p>")
+            self.pending = []
+            self.after_block = False
             return
-        if tag in _INLINE_TAGS:
+        self._replay_pending()
+        self.after_block = False
+
+    # —— события ———————————————————————————————————————————————
+
+    def _inline_open(self, tag: str, attrs: tuple) -> None:
+        if self.quote_depth:
             self._emit_open(tag, attrs)
             self.open_stack.append((tag, attrs))
             return
-        # Неизвестный тег (канонический HTML его не создаёт): развернуть,
-        # сохранив текст узлов.
-        return
+        if self.pending:
+            self.pending.append(("open", tag, attrs))  # §3.1 п.3: порядок
+            return
+        self._open_paragraph()
+        self._emit_open(tag, attrs)
+        self.open_stack.append((tag, attrs))
 
-    def _handle_close(self, tag: str) -> None:
-        if self.pre_depth > 0:
-            return  # обработано в raw-ветке _emit_events
-        if tag == "blockquote" and self.quote_depth > 0:
+    def _void(self, tag: str, attrs: tuple) -> None:
+        if self.quote_depth:
+            self._emit(f"<{tag}{_render_attrs(attrs)}/>")
+            return
+        if self.pending:
+            self.pending.append(("open", tag, attrs))
+            return
+        self._open_paragraph()
+        self._emit(f"<{tag}{_render_attrs(attrs)}/>")
+        self.saw_content = True
+
+    def _inline_close(self, tag: str) -> None:
+        if self.quote_depth:
+            self._close_inline(tag)
+            return
+        if self.pending:
+            self.pending.append(("close", tag))
+            return
+        self._close_inline(tag)
+
+    def _text(self, text: str) -> None:
+        if self.quote_depth:
+            self._emit_text(text)
+            return
+        if not self.paragraph_open and not self.open_stack and _is_blank(text):
+            return  # пробельный узел вне абзаца не открывает абзац
+        self._before_content()
+        self._open_paragraph()
+        self._emit_text(text)
+
+    def _open_block(self, tag: str, attrs: tuple) -> None:
+        # Отложенные теги материализуются в ТЕКУЩЕМ абзаце (их позиция —
+        # до блока); первый отложенный перенос поглощает структурный
+        # переход, каждый дополнительный — spacer (§3.2 P1).
+        pending, self.pending = self.pending, []
+        if not self.saw_content:
+            pending = [ev for ev in pending if ev[0] != "newline"]
+        spacers = 0
+        consumed_one = False
+        for ev in pending:
+            if ev[0] == "newline":
+                if not consumed_one:
+                    consumed_one = True
+                else:
+                    spacers += 1
+            elif ev[0] == "open":
+                self._open_paragraph()
+                if ev[1] in _VOID_TAGS:
+                    self._emit(f"<{ev[1]}{_render_attrs(ev[2])}/>")
+                else:
+                    self._emit_open(ev[1], ev[2])
+                    self.open_stack.append((ev[1], ev[2]))
+            else:
+                self._close_inline(ev[1])
+        self._flush_paragraph()
+        for _ in range(spacers):
+            self.out.append("<p><br></p>")
+        self.after_block = False
+        self.saw_content = True
+        if tag == "blockquote":
+            # Открывающий тег цитаты эмитится ровно один раз — в
+            # _close_block вместе с буфером; немедленная эмиссия здесь
+            # давала бы двойной <blockquote> в выводе.
+            self.quote_depth += 1
+            self.quote_attrs = attrs
+            self.quote_buffer = []
+        else:
+            self.out.append(f"<{tag}{_render_attrs(attrs)}>")
+            self.pre_depth += 1
+
+    def _close_block(self, tag: str) -> None:
+        if tag == "blockquote" and self.quote_depth:
             self._close_stack()  # защиты ради: неопечатанные строчные теги
-            self.carried = list(self.open_stack)
-            self.open_stack = []
             self.out.append(
                 f"<blockquote{_render_attrs(self.quote_attrs)}>"
                 + "".join(self.quote_buffer)
@@ -335,47 +397,56 @@ class _Assembler:
             )
             self.quote_depth -= 1
             self.quote_buffer = []
+            self.open_stack = []
+            self.after_block = True
             return
-        if tag == "pre" and self.pre_depth > 0:
-            return  # обработано в raw-ветке
-        if tag in _INLINE_TAGS:
-            self._close_inline(tag)
-            return
-        return
+        if tag == "pre" and self.pre_depth:
+            self.pre_depth -= 1
+            self.out.append("</pre>")
+            self.after_block = True
 
-    # —— строки ————————————————————————————————————————————————————————
-
-    def assemble(self, lines: list[list[tuple]]) -> str:
-        while lines and _line_is_blank(lines[0]):
-            lines.pop(0)
-        while lines and _line_is_blank(lines[-1]):
-            lines.pop()
-        for line in lines:
-            if _line_is_blank(line):
-                if self.quote_depth > 0:
+    def assemble(self, events: list[tuple]) -> str:
+        for ev in events:
+            kind = ev[0]
+            if self.pre_depth:
+                # Raw-режим: содержимое <pre> как есть (переносы литеральны).
+                if kind == "open":
+                    self.out.append(f"<{ev[1]}{_render_attrs(ev[2])}>")
+                    if ev[1] == "pre":
+                        self.pre_depth += 1
+                elif kind == "close":
+                    self.out.append(f"</{ev[1]}>")
+                    if ev[1] == "pre":
+                        self.pre_depth -= 1
+                        self.after_block = True
+                elif kind == "text":
+                    self.out.append(_escape_text(ev[1]))
+                else:  # ("newline",) внутри pre не возникает; защита:
+                    self.out.append("\n")
+                continue
+            if kind == "open":
+                tag = ev[1]
+                if tag in _BLOCK_TAGS:
+                    self._open_block(tag, ev[2])
+                elif tag in _INLINE_TAGS:
+                    self._inline_open(tag, ev[2])
+                elif tag in _VOID_TAGS:
+                    self._void(tag, ev[2])
+                # неизвестный тег: развернуть, сохранив текст узлов
+            elif kind == "close":
+                tag = ev[1]
+                if tag in _BLOCK_TAGS:
+                    self._close_block(tag)
+                elif tag in _INLINE_TAGS or tag in _VOID_TAGS:
+                    self._inline_close(tag)
+                # неизвестный тег игнорируется; void не создаёт второй break
+            elif kind == "text":
+                self._text(ev[1])
+            else:  # ("newline",)
+                if self.quote_depth:
                     self.quote_buffer.append("<br>")
                 else:
-                    self.empty_run += 1
-                continue
-            if self.quote_depth > 0:
-                if self.quote_buffer:
-                    self.quote_buffer.append("<br>")
-                self._emit_events(line)
-                continue
-            if self.paragraph_open:
-                if self.empty_run == 0:
-                    if not _line_opens_block(line):
-                        # Межстрочный <br> материализуется только перед
-                        # строчным содержимым; перед блочным элементом
-                        # разделителем служит сам блок (дефект `<p>до<br></p>`).
-                        self.paragraph.append("<br>")
-                else:
-                    self._flush_paragraph()
-                    self._start_paragraph(max(0, self.empty_run - 1))
-            else:
-                self._start_paragraph(max(0, self.empty_run - 1))
-            self.empty_run = 0
-            self._emit_events(line)
+                    self.pending.append(("newline",))
         self._flush_paragraph()
         return "".join(self.out)
 
@@ -385,8 +456,7 @@ def _convert(canonical_html: str) -> str:
     normalized = canonical_html.replace("\r\n", "\n").replace("\r", "\n")
     if not normalized.strip():
         return ""
-    lines = _split_lines(_tokenize(normalized))
-    return _Assembler().assemble(lines)
+    return _Assembler().assemble(_newline_events(_tokenize(normalized)))
 
 
 # —— медиа-префикс (ТЗ §5.2–5.4) ———————————————————————————————————————
