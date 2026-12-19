@@ -558,12 +558,13 @@ class RichTransitionNoticeTests(unittest.TestCase):
     def test_promoted_live_notice_keeps_event_key_and_shown(self) -> None:
         """Перенос live→instance с новыми ID не начинает показ заново."""
         from types import SimpleNamespace
+        from typing import Any
 
         import handlers.announcement_wizard as wizard
         import handlers.rich_transition_notice as notice
 
         user_data: dict = {}
-        context = SimpleNamespace(user_data=user_data)
+        context: Any = SimpleNamespace(user_data=user_data)
         old_key = notice.record_transition(
             user_data,
             actor_id=1,
