@@ -43,23 +43,25 @@ ACTION_EXTRAS = "extras"
 ACTION_MENU = "menu"
 # «rich_info» — временная кнопка-уведомление ordinary→Rich (ТЗ v3 §4.4):
 # на клавиатуре готового Rich она показывает только полный текст уведомления
-# (`query.answer`), ничего не меняя. В PANEL_ACTIONS она входит, чтобы
-# `panel_callback`/`parse_panel_callback`/`PANEL_CALLBACK_PATTERN` принимали
-# её как обычное действие панели; обработчик отвечает на неё до любых side
-# effects (см. handlers/announcement_panel.py).
+# (`query.answer`), ничего не меняя. В набор действий клавиатуры PANEL_ACTIONS
+# она НЕ входит (иначе ломается паритет состава кнопок §18–22), но парсер и
+# фильтр обработчика принимают её как служебное действие панели; обработчик
+# отвечает на неё до любых side effects (см. handlers/announcement_panel.py).
 ACTION_RICH_INFO = "rich_info"
 PANEL_ACTIONS = (
     ACTION_DATA,
     ACTION_PHOTOS,
     ACTION_EXTRAS,
     ACTION_MENU,
-    ACTION_RICH_INFO,
 )
+PANEL_CALLBACK_ACTIONS = (*PANEL_ACTIONS, ACTION_RICH_INFO)
 
 # Фильтр обработчика: только известные действия и числовой id экземпляра.
 # Строже `parse_panel_callback` он не заменяет: подделанный callback с тем же
 # префиксом всё равно получит короткий ответ, а не доменную ошибку.
-PANEL_CALLBACK_PATTERN = rf"^{PANEL_CALLBACK_PREFIX}({'|'.join(PANEL_ACTIONS)}):\d+$"
+PANEL_CALLBACK_PATTERN = (
+    rf"^{PANEL_CALLBACK_PREFIX}({'|'.join(PANEL_CALLBACK_ACTIONS)}):\d+$"
+)
 
 # Poster 2.5.3 §5: список ТЕКСТОВЫХ полей анонса. Он живёт не на отдельном
 # экране, а на самом управлении: у 0–1 фото — клавиатурой сообщения анонса,
@@ -142,7 +144,7 @@ def panel_callback(action: str, instance_id: int) -> str:
     восстанавливаются по экземпляру, поэтому устаревшая кнопка физически
     не может открыть чужой анонс.
     """
-    if action not in PANEL_ACTIONS:
+    if action not in PANEL_CALLBACK_ACTIONS:
         raise ValueError(f"Неизвестное действие панели анонса: {action!r}")
     return f"{PANEL_CALLBACK_PREFIX}{action}:{int(instance_id)}"
 
@@ -161,7 +163,7 @@ def parse_panel_callback(data: str | None) -> tuple[str, int] | None:
     if len(parts) != 2:
         return None
     action = parts[0][len(PANEL_CALLBACK_PREFIX) :]
-    if action not in PANEL_ACTIONS or not parts[1].isdigit():
+    if action not in PANEL_CALLBACK_ACTIONS or not parts[1].isdigit():
         return None
     instance_id = int(parts[1])
     if instance_id <= 0:

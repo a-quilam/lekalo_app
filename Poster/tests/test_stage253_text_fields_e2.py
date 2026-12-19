@@ -515,7 +515,6 @@ class FieldListOnAnnouncementTests(unittest.TestCase):
             [
                 controls.panel_callback(action, active.id)
                 for action in controls.PANEL_ACTIONS
-                if action != controls.ACTION_RICH_INFO
             ],
         )
         self.assertNotIn(
