@@ -304,6 +304,19 @@ def _record_rich_transition(
     if tuple(int(item) for item in receipt.message_ids or ()) != registered_ids:
         return None
     user_data = _pending_user_data(context)
+    existing = rich_transition_notice.peek_pending(
+        user_data,
+        actor_id=actor_id,
+        chat_id=chat_id,
+        draft_id=int(draft_id),
+        instance_id=int(instance.id),
+        message_ids=registered_ids,
+        kind=rich_transition_notice.KIND_INSTANCE,
+    )
+    if existing is not None:
+        # Событие уже перенесено с live-блока на этот экземпляр: сохраняем
+        # его event_key и отметку shown, не начиная показ заново.
+        return str(existing["event_key"])
     return rich_transition_notice.record_transition(
         user_data,
         actor_id=actor_id,

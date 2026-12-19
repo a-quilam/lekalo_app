@@ -555,6 +555,50 @@ class RichTransitionNoticeTests(unittest.TestCase):
         self.assertEqual(len(notices), 1, f"уведомление после финализации: {notices}")
         self.assertEqual(notices[0][1], f"anp_rich_info:{rich_inst.id}")
 
+    def test_promoted_live_notice_keeps_event_key_and_shown(self) -> None:
+        """Перенос live→instance с новыми ID не начинает показ заново."""
+        from types import SimpleNamespace
+
+        import handlers.announcement_wizard as wizard
+        import handlers.rich_transition_notice as notice
+
+        user_data: dict = {}
+        context = SimpleNamespace(user_data=user_data)
+        old_key = notice.record_transition(
+            user_data,
+            actor_id=1,
+            chat_id=2,
+            draft_id=3,
+            kind=notice.KIND_LIVE,
+            message_ids=[10, 11],
+            revision=4,
+        )
+        notice.mark_shown(user_data, old_key)
+        notice.promote_to_instance(
+            user_data,
+            event_key=old_key,
+            instance_id=7,
+            generation=2,
+            message_ids=[20],
+            revision=5,
+        )
+        receipt = SimpleNamespace(
+            actor_id=1,
+            chat_id=2,
+            final_revision=5,
+            previous_format="text",
+            delivery_format="rich",
+            message_ids=(20,),
+        )
+        instance = SimpleNamespace(id=7, generation=2, message_ids=(20,))
+        key = wizard._record_rich_transition(
+            context, draft_id=3, receipt=receipt, instance=instance
+        )
+        self.assertEqual(key, old_key)
+        record = user_data[notice.PENDING_KEY]
+        self.assertTrue(record["shown"], "отметка показа сохраняется")
+        self.assertEqual(record["message_ids"], [20])
+
     @scenario_test
     async def test_first_rich_live_finalize_no_notice(self, h) -> None:
         """Первый показ сразу Rich (5475 > 4096 → live уже Rich) — не смена."""
